@@ -200,7 +200,9 @@ bash bin/fm-anchor.sh aheadfull --anchor /absolute/anchor
 ```
 
 Local allstop checkpoints the vessel's tmux server and pane identities and the worker's isolated directory and instruction reference in a private receipt under the vessel state directory.
-It records confirmed worker stops before removing the server; an unavailable socket alone is not evidence of a stop.
+It records confirmed worker stops before removing a live server.
+If the private server is already gone (for example after a crash or reboot), local `allstop` checks any recorded same-boot server and terminal identities and verifies the vessel has stopped before recording its missing workers as stopped or parked.
+Both a missing socket and a stale socket file are supported; socket absence alone is not a stop receipt.
 `aheadfull` leaves a positively identified live original worker alone and recreates proven-stopped endpoints in their recorded tmux sessions.
 Each worker uses the existing relaunch transaction in its recorded worktree.
 Completed and validation-waiting tasks are not relaunched, and a validation daemon that was running is restarted and checked without submitting another validation.
@@ -215,9 +217,9 @@ A replacement is confirmed only after an incarnation-bound native turn signal; m
 If a replacement exits, retry `aheadfull` on the same harbor: it can relaunch into the same verified, stopped pane or leave the worker stopped if it is now done or awaiting validation.
 Use `allstop` to stop a partially resumed vessel again; it rechecks present workers and preserves verified stops for workers that had not restarted.
 
-For a legacy task without a receipt, reconnect its original vessel tmux server at the recorded vessel socket and run `allstop` while its endpoint is still verifiable.
-If that server was already discarded, there is no supported automatic recovery from the task record alone; leave the record and working copy intact and reconcile the original worker's history instead of making a lookalike pane or editing the record.
-A reused socket, foreign receipt or unverifiable worker stop still prevents replay.
+After a reboot, or for a legacy task without a receipt, run `allstop` before `aheadfull`.
+If a checkpointed server is still live but unreachable, reconnect its original socket. If a server is live but a recorded worker's endpoint is missing or ambiguous, reconcile it before retrying.
+A reused socket, foreign receipt or unverifiable worker stop still prevents replay. Do not create lookalike windows or edit task records to bypass these checks.
 An already stopped vessel can sail without restarting its workers.
 Sailing revalidates the stopped source and rebinds verified stop records to the receiving harbor only after checking them against the transferred task records and isolated directories.
 

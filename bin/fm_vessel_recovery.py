@@ -155,7 +155,7 @@ class Recovery:
             proc = identity(int(pid))
             after = self.socket.lstat()
         except subprocess.CalledProcessError as exc:
-            # The receipt must still prove that workers stopped.
+            # Socket absence alone is not proof that workers stopped.
             if tmux_server_absent(exc.returncode, exc.stderr, self.socket):
                 return None
             sys.stderr.write(exc.stderr)
@@ -303,15 +303,25 @@ class Recovery:
         receipt.update(owner=self.owner, socket=str(self.socket), server=None)
         self.save()
 
-    def begin_stop(self):
+    def begin_stop(self, *, allow_cold=False):
         previous = self.receipt
-        if previous and previous["phase"] == "stopping":
+        server = self.server()
+        cold = allow_cold and server is None
+        if cold and previous:
+            for old in (previous["server"], previous.get("replacement_server")):
+                if old and old[0] == self.boot and identity(old[1][0]) == old[1]:
+                    raise ValueError(
+                        f"original tmux server unavailable but still running: {self.socket}"
+                    )
+        stopping = previous is not None and previous["phase"] == "stopping"
+        if stopping:
             self.check_tasks()
-            return
+            if not cold or previous["server"] is None or previous["shutdown"]:
+                return
         resuming = previous is not None and previous["phase"] == "resuming"
-        server, replacement = (
-            self.recovery_server() if resuming else (self.server(), False)
-        )
+        replacement = False
+        if resuming and not cold:
+            server, replacement = self.recovery_server()
         panes = self.panes(server)
         paths = sorted(self.state.glob("*.meta"))
         if resuming and {path.stem for path in paths} != previous["tasks"].keys():
@@ -321,7 +331,7 @@ class Recovery:
             task = path.stem
             meta = self.metadata(task)
             prior = previous["tasks"].get(task) if previous else None
-            if resuming:
+            if resuming or stopping:
                 published = self.check_task(task, prior, meta)
                 task_identity = prior["identity"]
             else:
@@ -337,7 +347,9 @@ class Recovery:
                     and (
                         prior["outcome"] == "parked"
                         or (
-                            resuming and prior["outcome"] == "stopped" and not published
+                            (resuming or stopping)
+                            and prior["outcome"] == "stopped"
+                            and not published
                         )
                     )
                 ):
@@ -345,10 +357,11 @@ class Recovery:
                     tasks[task].pop("retry_tx", None)
                     tasks[task].pop("deferred", None)
                     continue
-                raise ValueError(
-                    f"{task}: original endpoint {endpoint} not found on {self.socket}; no verified stop receipt. Reconnect its original server and retry allstop; do not recreate a lookalike window"
-                )
-            if resuming:
+                if not cold:
+                    raise ValueError(
+                        f"{task}: original endpoint {endpoint} not found on {self.socket}; no verified stop receipt. Reconnect its original server and retry allstop; do not recreate a lookalike window"
+                    )
+            elif resuming:
                 self.check_recovery_pane(task, prior, workers, replacement)
             elif (
                 len(workers) != 1
@@ -362,9 +375,11 @@ class Recovery:
                 )
             tasks[task] = {
                 "identity": task_identity,
-                "pane": workers[0][:3],
+                "pane": workers[0][:3] if workers else None,
                 "generation": meta.get("spawn_gen"),
-                "validation_wait": self.crew_waiting(task),
+                "validation_wait": bool(
+                    (stopping and prior["validation_wait"]) or self.crew_waiting(task)
+                ),
                 "outcome": "pending",
             }
         self.receipt = {
@@ -375,9 +390,14 @@ class Recovery:
             "tasks": tasks,
             "phase": "stopping",
             "shutdown": False,
+            "cold_stop": cold,
             "token": uuid.uuid4().hex,
             "restart_validation": self.daemon_running()
-            or (resuming and previous["restart_validation"]),
+            or bool(
+                (resuming or stopping or cold)
+                and previous
+                and previous["restart_validation"]
+            ),
         }
         self.save()
 
@@ -439,6 +459,28 @@ class Recovery:
                 continue
             meta = self.metadata(task)
             self.check_task(task, entry, meta)
+            if entry["pane"] is None:
+                terminal = meta.get("tmux_worker_terminal")
+                if terminal:
+                    match = re.fullmatch(
+                        r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):[0-9]+:[1-9][0-9]*(?::[0-9]+)?",
+                        terminal,
+                    )
+                    if not match or (
+                        match[1] == self.boot
+                        and self.run(
+                            sys.executable,
+                            SCRIPTS / "fm-tmux-worker.py",
+                            "gone",
+                            terminal,
+                            check=False,
+                        ).returncode
+                    ):
+                        raise ValueError(
+                            f"{task}: cannot verify the recorded worker terminal is gone"
+                        )
+                # No pane to stop. Only finish_stop can credit the vessel-wide stop.
+                continue
             current = panes.get(entry["identity"]["endpoint"], [])
             if len(current) != 1 or current[0][:3] != entry["pane"]:
                 raise ValueError(
@@ -456,10 +498,30 @@ class Recovery:
                 )
             entry["outcome"] = "parked" if entry["validation_wait"] else "stopped"
             self.save()
+        return server is not None
 
     def before_server_stop(self):
-        self.check_original_server(self.server())
+        server = self.server()
+        self.check_original_server(server)
+        if server is None:
+            return False
         self.receipt["shutdown"] = True
+        self.save()
+        return True
+
+    def finish_stop(self):
+        if self.server() is not None:
+            raise ValueError(
+                f"tmux server is still running after shutdown: {self.socket}"
+            )
+        self.check_tasks()
+        for entry in self.receipt["tasks"].values():
+            if entry["outcome"] == "pending":
+                if entry["pane"] is not None:
+                    raise ValueError("original pane was not stopped")
+                entry["outcome"] = "parked" if entry["validation_wait"] else "stopped"
+        self.receipt["shutdown"] = True
+        self.receipt.pop("cold_stop", None)
         self.save()
 
     def check_tasks(self):
@@ -522,16 +584,22 @@ fm_busy_source_trusted "$4" "$source"
             legacy = next(iter(sorted(self.state.glob("*.meta"))), None)
             if legacy:
                 raise ValueError(
-                    f"{legacy.stem}: no allstop receipt for the original tmux socket/server and worker stop. Reconnect the original server and run allstop first; an already-discarded legacy server cannot be reconstructed from task metadata"
+                    f"{legacy.stem}: no allstop receipt; run allstop first to reconcile the vessel's workers"
                 )
             return
         if self.receipt["phase"] == "complete":
             return
+        if self.receipt.get("cold_stop"):
+            raise ValueError(
+                "vessel shutdown is incomplete; retry allstop before aheadfull"
+            )
         token = self.receipt["token"]
         server, replacement = self.recovery_server()
         panes = self.panes(server)
         self.check_tasks()
         self.receipt["phase"] = "resuming"
+        if replacement:
+            self.receipt["replacement_server"] = server
         self.save()
         if self.receipt["restart_validation"] and not self.daemon_running():
             self.run("no-mistakes", "daemon", "start")
@@ -582,6 +650,8 @@ fm_busy_source_trusted "$4" "$source"
                             "could not verify the newly created recovery tmux server"
                         )
                     replacement = True
+                    self.receipt["replacement_server"] = server
+                    self.save()
                 elif (
                     session
                     not in self.tmux(

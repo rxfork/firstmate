@@ -310,9 +310,8 @@ def stop_vessel(anchor, record, approved=None, recovery=None, lock_fd=None):
         return result.stdout.splitlines()
 
     shells = set()
-    if recovery is not None:
-        recovery.stop_workers()
-    if socket.is_socket() and recovery is None:
+    has_server = recovery.stop_workers() if recovery is not None else socket.is_socket()
+    if has_server and recovery is None:
         windows = tmux("list-windows", "-a", "-F", "#{session_name}:#{window_name}")
         for path in Path(options["FM_STATE_OVERRIDE"]).glob("*.meta"):
             metadata = dict(
@@ -324,7 +323,7 @@ def stop_vessel(anchor, record, approved=None, recovery=None, lock_fd=None):
                 stop(
                     [str(scripts / "fm-control.sh"), path.stem, "exit"], lifecycle=True
                 )
-    if socket.is_socket():
+    if has_server:
         panes = tmux(
             "list-panes", "-a", "-F", "#{pid}\t#{pane_pid}\t#{pane_current_command}"
         )
@@ -422,9 +421,11 @@ def stop_vessel(anchor, record, approved=None, recovery=None, lock_fd=None):
             finally:
                 os.close(fd)
         stop([str(scripts / "fm-watch-arm.sh"), "--stop"])
-        if socket.is_socket() and not errors:
-            if recovery is not None:
-                recovery.before_server_stop()
+        if not errors and (
+            recovery.before_server_stop()
+            if recovery is not None
+            else socket.is_socket()
+        ):
             try:
                 tmux("kill-server")
             except subprocess.CalledProcessError as error:
@@ -436,6 +437,8 @@ def stop_vessel(anchor, record, approved=None, recovery=None, lock_fd=None):
             if not remaining or time.monotonic() >= deadline:
                 break
             time.sleep(0.1)
+    if recovery is not None and not remaining and not errors:
+        recovery.finish_stop()
     return {
         "stopped": not remaining and not errors,
         "remaining": remaining,

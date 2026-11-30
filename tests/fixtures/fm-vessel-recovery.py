@@ -31,6 +31,14 @@ def save():
 if mode == "tmux":
     command = args[2]
     panes = server["panes"]
+    stale = world / "stale-socket"
+    if stale.exists():
+        if command not in ("display-message", "new-session"):
+            sys.exit(f"unexpected {command} for a stale socket")
+        if command == "display-message":
+            sys.exit(f"no server running on {sock}")
+        sock.unlink()
+        stale.unlink()
     if command == "display-message":
         print(server["pid"])
     elif command == "list-panes":

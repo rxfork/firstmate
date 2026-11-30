@@ -1368,6 +1368,7 @@ stale_tmux_socket_does_not_block_recovery() (
     mkdir -p "${socket%/*}"
     python3 -c 'import socket, sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$socket"
     [ -S "$socket" ] || fail 'test did not leave a stale socket'
+    bash "$ANCHOR_CLI" allstop --anchor "$anchor" >/dev/null || fail 'allstop refused a stale socket'
     if [ "$mode" = launch ]; then
       output=$(bash "$ANCHOR_CLI" open --anchor "$anchor" --agent pi -- \
         bash "$ANCHOR_CLI" aheadfull --anchor "$anchor" --if-pending -- touch "$anchor/launched" 2>&1) || fail "launch refused a stale socket: $output"
@@ -1400,7 +1401,7 @@ recovery_fixture() {
   mkdir -p "$anchor" "$1/core/bin" "$1/fakebin"
   configure "$anchor"
   bash "$ANCHOR_CLI" init --anchor "$anchor" --agent pi >/dev/null
-  cp "$ROOT/bin/"fm-{anchor.sh,vessel.py,vessel-lock-lib.sh,busy-lib.sh,wake-lib.sh,path-lib.sh} "$ROOT/bin/"fm_{raise_anchor,vessel_recovery}.py "$1/core/bin/"
+  cp "$ROOT/bin/"fm-{anchor.sh,vessel.py,vessel-lock-lib.sh,busy-lib.sh,wake-lib.sh,path-lib.sh,tmux-worker.py} "$ROOT/bin/"fm_{raise_anchor,vessel_recovery}.py "$1/core/bin/"
   for dir in 'fakebin/tmux tmux' 'fakebin/no-mistakes daemon' 'core/bin/fm-control.sh control' 'core/bin/fm-watch-arm.sh watch' 'core/bin/fm-crew-state.sh crew'; do
     read -r tool mode <<< "$dir"
     printf '#!/bin/sh\nexec python3 "%s/tests/fixtures/fm-vessel-recovery.py" %s "$@"\n' "$ROOT" "$mode" > "$1/$tool"
@@ -1493,6 +1494,118 @@ allstop_resume_replays_owned_work_once() (
   pass 'allstop migrates live legacy records; interrupted publication and concurrent resume launch one worker and preserve parked work'
 )
 
+allstop_recovers_without_the_original_server() (
+  local mode world output receipt blocker stop_rc resume_rc terminal launches=dirty starts=validation old_boot=0a000000-0000-0000-0000-000000000000
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  for mode in legacy interrupted uncommitted reboot resuming complete; do (
+    world="$TMP_ROOT/cold-$mode"
+    recovery_fixture "$world"
+    receipt="$FM_STATE_OVERRIDE/.vessel-recovery.json"
+    case "$mode" in
+      interrupted|reboot)
+        touch "$world/refuse-stop"
+        if bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" > "$world/stop" 2>&1; then fail 'unconfirmed worker stop succeeded'; fi
+        ;;
+      uncommitted)
+        bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+        recovery_bind_socket
+        ;;
+      resuming|complete)
+        if [ "$mode" = resuming ]; then
+          recovery_interrupt_after_publication "$world"
+          mv "$recovery_socket" "$recovery_socket.offline"
+          if output=$(bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" 2>&1); then fail 'detached replacement server was mistaken for a dead server'; fi
+          assert_contains "$output" 'still running' 'detached replacement server diagnostic'
+          mv "$recovery_socket.offline" "$recovery_socket"
+        else
+          bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+          bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'initial aheadfull failed'
+        fi
+        recovery_server=$recovery_replacement
+        env -i "$(command -v sleep)" 120 & recovery_replacement=$!
+        jq --argjson pid "$recovery_replacement" '.replacement_pid = $pid' "$world/tmux.json" > "$world/next.json"
+        mv "$world/next.json" "$world/tmux.json"
+        launches=$'dirty\ndirty' starts=$'validation\nvalidation'
+        ;;
+    esac
+    case "$mode" in
+      reboot|uncommitted)
+        python3 - "$receipt" "$mode" "$old_boot" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+receipt = json.loads(path.read_text())
+body = receipt['body']
+if sys.argv[2] == 'reboot':
+    # A prior boot's PID/start pair happens to match a live process now.
+    body['server'][0] = sys.argv[3]
+else:
+    # All worker stops were acknowledged, but the shutdown wasn't committed.
+    body['shutdown'] = False
+receipt['sha256'] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+path.write_text(json.dumps(receipt))
+PY
+        if [ "$mode" = reboot ]; then
+          printf 'tmux_worker_terminal=%s:1:%s:1\n' "$old_boot" "$recovery_pane" >> "$FM_STATE_OVERRIDE/dirty.meta"
+        fi
+        ;;
+      *)
+        kill "$recovery_server"
+        wait "$recovery_server" 2>/dev/null || true
+        ;;
+    esac
+    if [ "$mode" = reboot ] || [ "$mode" = complete ]; then
+      touch "$world/stale-socket"
+    else
+      rm "$recovery_socket"
+    fi
+    rm -f "$world/validation-running"
+    jq '.panes = {}' "$world/tmux.json" > "$world/next.json"
+    mv "$world/next.json" "$world/tmux.json"
+    if [ "$mode" = legacy ]; then
+      env -i FM_HOME="$FM_HOME" "$(command -v sleep)" 10 & blocker=$!
+      stop_rc=0 resume_rc=0
+      bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" > "$world/blocked-stop" 2>&1 || stop_rc=$?
+      bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" > "$world/blocked-resume" 2>&1 || resume_rc=$?
+      kill "$blocker" 2>/dev/null || true
+      wait "$blocker" 2>/dev/null || true
+      [ "$stop_rc" != 0 ] && [ "$resume_rc" != 0 ] || fail 'cold recovery credited a stop with a live vessel process'
+      assert_contains "$(< "$world/blocked-stop")" 'shutdown incomplete' 'live vessel process diagnostic'
+      assert_contains "$(< "$world/blocked-resume")" 'retry allstop before aheadfull' 'incomplete cold stop diagnostic'
+
+      env -i "$(command -v setsid)" "$(command -v sleep)" 10 & blocker=$!
+      for _ in $(seq 1 20); do
+        terminal=$(python3 "$world/core/bin/fm-tmux-worker.py" record "$blocker" 2>/dev/null) && break
+        sleep 0.05
+      done
+      [ -n "$terminal" ] || fail 'fixture did not create a terminal session'
+      printf 'tmux_worker_terminal=%s\n' "$terminal" >> "$FM_STATE_OVERRIDE/dirty.meta"
+      stop_rc=0
+      bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" > "$world/blocked-terminal" 2>&1 || stop_rc=$?
+      kill "$blocker" 2>/dev/null || true
+      wait "$blocker" 2>/dev/null || true
+      [ "$stop_rc" != 0 ] || fail 'cold allstop ignored a live recorded terminal'
+      assert_contains "$(< "$world/blocked-terminal")" 'cannot verify the recorded worker terminal is gone' 'live terminal diagnostic'
+    fi
+    output=$(bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" 2>&1) || fail "cold allstop ($mode): $output"
+    jq -e '.body.shutdown and .body.tasks.dirty.outcome == "stopped" and .body.tasks.parked.outcome == "parked"' "$receipt" >/dev/null || fail 'cold allstop did not publish stopped and parked outcomes'
+    bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'cold allstop was not repeatable'
+    case "$mode" in
+      resuming|complete) [ "$(< "$world/launches")" = dirty ] || fail 'allstop duplicated a launch' ;;
+      *) [ ! -e "$world/launches" ] || fail 'allstop launched a worker' ;;
+    esac
+    bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail "cold aheadfull ($mode) failed"
+    bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'repeated aheadfull failed'
+    [ "$(< "$world/launches")" = "$launches" ] || fail 'cold recovery lost or duplicated the active worker or relaunched parked work'
+    [ "$(< "$TREEHOUSE_ROOT/dirty/file")" = 'unsaved edits' ] || fail 'cold recovery discarded dirty work'
+    case "$mode" in
+      legacy) [ ! -e "$world/starts" ] || fail 'legacy cold recovery started an unrecorded daemon' ;;
+      *) [ "$(< "$world/starts")" = "$starts" ] || fail 'cold recovery forgot or duplicated validation startup' ;;
+    esac
+  ); done
+  pass 'allstop reconciles absent and stale tmux after legacy shutdown, reboot, or interrupted and completed recovery'
+)
+
 interrupted_allstop_retains_the_original_worker() (
   local world="$TMP_ROOT/is" output
   local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
@@ -1501,6 +1614,8 @@ interrupted_allstop_retains_the_original_worker() (
   if bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" > "$world/stop" 2>&1; then fail 'unconfirmed worker stop succeeded'; fi
   [ -S "$recovery_socket" ] || fail 'unverified stop destroyed the original server'
   mv "$recovery_socket" "$recovery_socket.offline"
+  if output=$(bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" 2>&1); then fail 'missing socket was mistaken for a dead original server'; fi
+  assert_contains "$output" 'original tmux server unavailable but still running' 'live original server diagnostic'
   if output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" 2>&1); then fail 'unavailable live original server allowed resume'; fi
   assert_contains "$output" 'original tmux server unavailable' 'missing original socket diagnostic'
   mv "$recovery_socket.offline" "$recovery_socket"
@@ -1708,4 +1823,9 @@ interrupted_resume_can_allstop_again() (
   pass 'allstop can reconcile interrupted resume without forgetting workers that had not restarted yet'
 )
 
-fm_test_run completed_backlog_refusal_does_not_block_launch arrival_resumes_workers_with_no_tmux_socket_directory sailing_reuses_verified_allstop pushing_reuses_empty_allstop dead_published_worker_can_resume_in_place replacement_now_waiting_stays_parked interrupted_resume_can_allstop_again resume_recreates_recorded_tmux_sessions stopped_vessel_refuses_scout_promotion stopped_vessel_refuses_review_resume_without_writes stale_tmux_socket_does_not_block_recovery legacy_stop_without_evidence_refuses allstop_resume_replays_owned_work_once interrupted_allstop_retains_the_original_worker host_xdg_paths_are_preserved shell_startup_does_not_poison_sailing interrupted_copy_can_retry_without_cleanup legacy_cache_records_remain_usable interrupted_initialization_resumes projects_use_main_then_master_or_skip sailing_can_cancel_without_losing_work source_stop_refusal_can_cancel_before_registration cancellation_revokes_delayed_activation opening_offers_sailing_recovery opening_initializes_and_preserves_runtime_arguments opening_refusals_do_not_launch_or_adopt_state opening_sails_new_and_registered_vessels interactive_scuttling_requires_exact_confirmation named_vessels_are_independent vessel_names_and_layout_are_validated named_vessels_sail_independently vessel_project_failures_block_launch_and_can_retry vessel_projects_clone_origins_only_when_missing scuttling_waits_for_requested_primary_cleanup scuttling_requires_confirmation_and_preserves_outside_files scuttling_refuses_live_work_and_its_own_primary scuttling_a_cache_does_not_touch_other_harbors replaced_anchor_locks_are_rejected pushing_anchors_the_destination_without_reverse_ssh pushing_retries_copy_and_activation_failures pushing_lost_activation_ack_never_overwrites_active_work pushing_rejects_conflicts_and_its_own_primary pushing_unknown_work_refuses_without_killing_it sailing_stops_registered_work_without_discarding_state unavailable_sources_report_the_payload_reason source_stop_errors_preserve_the_refusal_reason unknown_source_work_blocks_copy_without_killing_it inactive_cache_is_not_an_authoritative_source harbor_names_are_lowercase_and_unique pending_arrival_never_exports_its_cache sailing_does_not_confuse_ssh_aliases_with_multiple_holders sailing_copies_and_redirects_origin sailing_follows_hints_and_syncs_inactive_cache failed_copy_can_retry_without_launching lost_origin_ack_does_not_activate_destination sailing_falls_back_when_last_known_is_unreachable sailing_never_adopts_an_unrelated_vessel sailing_refuses_conflicting_anchored_copies sailing_refuses_source_changes_before_copy core_environment_composes_forwarding_layers unanchored_launch_is_refused local_anchor_records_options_and_preserves_argv boarding_gate_never_repairs_metadata options_and_unregistered_work_are_preserved anchor_operations_use_one_regular_lock raising_anchor_prompts_without_moving_or_deleting_work sailing_confirms_remote_process_shutdown_before_copying stale_process_approvals_never_signal_a_new_identity
+if [ -n "${FM_TEST_ONLY:-}" ]; then
+  "$FM_TEST_ONLY"
+  exit
+fi
+
+fm_test_run allstop_recovers_without_the_original_server completed_backlog_refusal_does_not_block_launch arrival_resumes_workers_with_no_tmux_socket_directory sailing_reuses_verified_allstop pushing_reuses_empty_allstop dead_published_worker_can_resume_in_place replacement_now_waiting_stays_parked interrupted_resume_can_allstop_again resume_recreates_recorded_tmux_sessions stopped_vessel_refuses_scout_promotion stopped_vessel_refuses_review_resume_without_writes stale_tmux_socket_does_not_block_recovery legacy_stop_without_evidence_refuses allstop_resume_replays_owned_work_once interrupted_allstop_retains_the_original_worker host_xdg_paths_are_preserved shell_startup_does_not_poison_sailing interrupted_copy_can_retry_without_cleanup legacy_cache_records_remain_usable interrupted_initialization_resumes projects_use_main_then_master_or_skip sailing_can_cancel_without_losing_work source_stop_refusal_can_cancel_before_registration cancellation_revokes_delayed_activation opening_offers_sailing_recovery opening_initializes_and_preserves_runtime_arguments opening_refusals_do_not_launch_or_adopt_state opening_sails_new_and_registered_vessels interactive_scuttling_requires_exact_confirmation named_vessels_are_independent vessel_names_and_layout_are_validated named_vessels_sail_independently vessel_project_failures_block_launch_and_can_retry vessel_projects_clone_origins_only_when_missing scuttling_waits_for_requested_primary_cleanup scuttling_requires_confirmation_and_preserves_outside_files scuttling_refuses_live_work_and_its_own_primary scuttling_a_cache_does_not_touch_other_harbors replaced_anchor_locks_are_rejected pushing_anchors_the_destination_without_reverse_ssh pushing_retries_copy_and_activation_failures pushing_lost_activation_ack_never_overwrites_active_work pushing_rejects_conflicts_and_its_own_primary pushing_unknown_work_refuses_without_killing_it sailing_stops_registered_work_without_discarding_state unavailable_sources_report_the_payload_reason source_stop_errors_preserve_the_refusal_reason unknown_source_work_blocks_copy_without_killing_it inactive_cache_is_not_an_authoritative_source harbor_names_are_lowercase_and_unique pending_arrival_never_exports_its_cache sailing_does_not_confuse_ssh_aliases_with_multiple_holders sailing_copies_and_redirects_origin sailing_follows_hints_and_syncs_inactive_cache failed_copy_can_retry_without_launching lost_origin_ack_does_not_activate_destination sailing_falls_back_when_last_known_is_unreachable sailing_never_adopts_an_unrelated_vessel sailing_refuses_conflicting_anchored_copies sailing_refuses_source_changes_before_copy core_environment_composes_forwarding_layers unanchored_launch_is_refused local_anchor_records_options_and_preserves_argv boarding_gate_never_repairs_metadata options_and_unregistered_work_are_preserved anchor_operations_use_one_regular_lock raising_anchor_prompts_without_moving_or_deleting_work sailing_confirms_remote_process_shutdown_before_copying stale_process_approvals_never_signal_a_new_identity

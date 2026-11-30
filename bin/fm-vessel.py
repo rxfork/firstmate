@@ -575,7 +575,7 @@ def prepare_source(
     result = stop_vessel(anchor, record, approved, recovery, lock_fd=lock_fd)
     if result["stopped"] and recovery is not None:
         # Bind even a prior local allstop to this arrival, but only after verifying the source is stopped.
-        recovery.receipt.update(shutdown=True, handoff_id=record["handoff_id"])
+        recovery.receipt["handoff_id"] = record["handoff_id"]
         recovery.save()
     return {"record": record, **result}
 
@@ -1374,7 +1374,7 @@ def main():
                 if args.operation == "aheadfull":
                     recovery.resume()
                 else:
-                    recovery.begin_stop()
+                    recovery.begin_stop(allow_cold=True)
                     result = with_stop_confirmation(
                         lambda approved: stop_vessel(anchor, record, approved, recovery)
                     )
