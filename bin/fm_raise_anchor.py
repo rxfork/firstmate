@@ -333,7 +333,7 @@ def stop_vessel(anchor, record, approved=None, recovery=None, lock_fd=None):
             if command in ("bash", "fish", "zsh", "sh", "dash"):
                 shells.add(int(pid))
     review_stop_refused = False
-    if shutil.which("no-mistakes"):
+    if shutil.which("no-mistakes") and (recovery is None or recovery.daemon_running()):
         command = ["no-mistakes", "daemon", "stop"]
         if approved is not None and approved.get("force_review_stop") is True:
             command.append("--force")

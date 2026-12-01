@@ -105,6 +105,10 @@ elif mode == "daemon":
     if args == ["daemon", "status"]:
         print("daemon running" if health.exists() else "daemon not running")
     elif args == ["daemon", "stop"]:
+        if (world / "active-pipeline-record").exists():
+            sys.exit(
+                "refusing daemon stop because 1 active pipeline runs are in progress"
+            )
         health.unlink(missing_ok=True)
     elif args == ["daemon", "start"]:
         health.touch()

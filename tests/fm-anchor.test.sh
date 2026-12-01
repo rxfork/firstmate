@@ -672,6 +672,7 @@ sailing_stops_registered_work_without_discarding_state() (
   printf 'kind=ship\nwindow=firstmate:fm-%s\nworktree=%s\nproject=%s\nharness=pi\nmode=local-only\nbranch=%s\n' \
     "$task" "$TREEHOUSE_ROOT/$task" "$project" "$task" > "$FM_STATE_OVERRIDE/$task.meta"
   printf 'uncommitted work\n' > "$TREEHOUSE_ROOT/$task/file"
+  touch "$NM_HOME/fixture-daemon-running"
   if [ "$already_stopped" = yes ]; then
     bash "$FM_FIXTURE_WORLD/source-core/bin/fm-anchor.sh" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'source allstop failed'
     [ ! -S "$TMUX_TMPDIR/tmux-$(id -u)/default" ] || fail 'source allstop left the old server'
@@ -1453,6 +1454,9 @@ allstop_resume_replays_owned_work_once() (
   receipt="$FM_STATE_OVERRIDE/.vessel-recovery.json"
   bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" > "$world/stop" || fail 'allstop did not verify shutdown'
   [ ! -S "$recovery_socket" ] && [ ! -e "$world/validation-running" ] || fail 'allstop left original services running'
+  touch "$world/active-pipeline-record"
+  output=$(bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" 2>&1) || fail "repeat allstop with daemon already down: $output"
+  [ -f "$world/active-pipeline-record" ] || fail 'allstop removed the active pipeline record'
   cp "$receipt" "$world/receipt"
   printf 'corrupt\n' > "$receipt"
   if output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/forbidden" 2>&1); then fail 'corrupt receipt allowed launch'; fi

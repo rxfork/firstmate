@@ -118,9 +118,18 @@ elif operation in ("control", "watch", "daemon", "tmux"):
         else:
             raise AssertionError("unexpected tmux stop operation")
     elif operation == "daemon":
-        assert args in (["daemon", "stop"], ["daemon", "status"])
+        assert (
+            len(args) == 2
+            and args[0] == "daemon"
+            and args[1] in ("start", "stop", "status")
+        )
+        running = Path(os.environ["NM_HOME"]) / "fixture-daemon-running"
         if args[1] == "status":
-            print("not running")
+            print("daemon running" if running.exists() else "daemon not running")
+        elif args[1] == "start":
+            running.touch()
+        else:
+            running.unlink(missing_ok=True)
     else:
         assert args == ["--stop"]
 elif operation == "rsync":
