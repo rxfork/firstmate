@@ -201,6 +201,14 @@ Explicit numeric timeouts at or below the cap are preserved.
 Unset or invalid values leave Bash calls unchanged.
 The cap applies to secondmates loading the same extension, but does not affect workers that do not load it.
 
+## Pi primary context rollover
+
+The trusted Firstmate project extension for the main Linux Pi or Pi-signed session blocks automatic compaction, including overflow retries; manual `/compact` is unchanged.
+When a request finishes at or above 60% of the active model's context window, the session runs the Firstmate `stow` skill before opening a new session.
+Only a complete, reset-safe stow receipt can authorize the replacement; an unresolved stow or an overflow keeps the original transcript available.
+Rollover changes the main conversation, not the worker endpoints, task branches, or their supervision records.
+Workers, secondmates, and the internal supervision branch are not subject to this policy.
+
 ## Pi repeated-read containment
 
 The tracked `.pi/extensions/fm-primary-read-repetition.ts` extension provides an optional read-loop safeguard for a Linux Pi primary.

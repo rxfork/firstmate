@@ -402,7 +402,7 @@ family_for_basename() {
     fm-calm-pi-queue-retention-live-e2e.test.sh|\
     fm-herdr-submit-confirm-live-e2e.test.sh|\
     fm-backend-rex-composer-live-e2e.test.sh|\
-    fm-watch-wedge-cap-live.test.sh|fm-read-repetition-live.test.sh|\
+    fm-watch-wedge-cap-live.test.sh|fm-read-repetition-live.test.sh|fm-context-rollover-live.test.sh|\
     fm-claude-tool-exclude-live.test.sh)
       printf '%s\n' live-harness-optin
       ;;
@@ -1454,6 +1454,10 @@ families_for_changed_path() {
     .pi/extensions/fm-primary-read-repetition.ts|.pi/extensions/lib/fm-primary-read-repetition-policy.ts|tests/fixtures/fm-read-repetition-sdk.mjs|tests/fixtures/fm-read-repetition-live.mjs)
       printf '%s\n' __script__:fm-read-repetition.test.sh
       printf '%s\n' __script__:fm-read-repetition-live.test.sh
+      printf '%s\n' __script__:fm-pi-primary-types.test.sh
+      ;;
+    .pi/extensions/fm-primary-context-rollover.ts|tests/fixtures/fm-context-rollover-live.mjs)
+      printf '%s\n' __script__:fm-context-rollover-live.test.sh
       printf '%s\n' __script__:fm-pi-primary-types.test.sh
       ;;
     tests/fixtures/fm-claude-request-capture.py)

@@ -3763,6 +3763,24 @@ On 2.0.22 the brief is submitted on its own, yet the composer still reads pendin
 `opencode debug config` on 2.0.11 normalized the launch's legacy `{"permission":{"*":"allow"}}` into an allow-all `permissions` rule; the same command printed no configuration on 2.0.22, so on 2.0.22 the legacy shape rests on the earlier 2.0.21 verification recorded in the OpenCode harness reference.
 `tests/fm-spawn-dispatch-profile.test.sh` pins the gate's outcomes portably: an auto-submitted brief gets no extra Enter, a prefilled brief gets exactly one, a composer that reads unknown before it draws gets its one Enter only once it reads pending, a composer that only reads unknown gets its one Enter at the submit deadline, and a turn that never starts fails the spawn.
 
+## Pi primary context rollover
+
+Verified on 2026-12-01 with Linux Pi 1.7.0 using a synthetic provider in the real RPC session lifecycle.
+The fixture supplies context usage at or just below 60% and separately triggers Pi's own automatic compaction check.
+It checks that a successful stow opens a new session and an unresolved stow, a below-threshold request, a worker, and a secondmate do not.
+The operator contract is in [configuration](../configuration.md#pi-primary-context-rollover).
+
+```text
+$ bash tests/fm-context-rollover-live.test.sh
+Pi RPC: safe passed
+Pi RPC: blocked passed
+Pi RPC: below passed
+Pi RPC: worker passed
+Pi RPC: secondmate passed
+Pi RPC: threshold passed
+ok - Pi 1.7.0 primary context rollover
+```
+
 ## Pi repeated-read containment
 
 Verified on 2026-10-27 UTC on Linux x86_64 with Node 24.22.1 and npm 11.19.1.
