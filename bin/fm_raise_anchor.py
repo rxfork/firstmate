@@ -53,10 +53,10 @@ def session_pid(record):
     return lock.read_text().partition("\n")[0]
 
 
-def vessel_processes(anchor, record):
+def vessel_processes(anchor, record, *, include_primary_pid=True):
     vessel = Path(record["options"]["FM_HOME"])
     actors = ancestors(os.getpid())
-    pid = session_pid(record)
+    pid = session_pid(record) if include_primary_pid else ""
     if pid.isdigit():
         actors.discard(int(pid))
     result = []

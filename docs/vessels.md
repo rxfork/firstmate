@@ -217,7 +217,10 @@ A replacement is confirmed only after an incarnation-bound native turn signal; m
 If a replacement exits, retry `aheadfull` on the same harbor: it can relaunch into the same verified, stopped pane or leave the worker stopped if it is now done or awaiting validation.
 Use `allstop` to stop a partially resumed vessel again; it rechecks present workers and preserves verified stops for workers that had not restarted.
 
-After a reboot, or for a legacy task without a receipt, run `allstop` before `aheadfull`.
+On Linux, `firstmate launch` detects a changed boot ID and runs recovery before opening Pi, even without a prior `allstop`.
+This does not launch anything at system boot or stop a reachable tmux server.
+A missing or stale socket on the same boot does not trigger automatic recovery.
+If an old vessel has neither a saved boot ID nor a boot-scoped worker or server record, run `allstop` once before `aheadfull`.
 If a checkpointed server is still live but unreachable, reconnect its original socket. If a server is live but a recorded worker's endpoint is missing or ambiguous, reconcile it before retrying.
 A reused socket, foreign receipt or unverifiable worker stop still prevents replay. Do not create lookalike windows or edit task records to bypass these checks.
 An already stopped vessel can sail without restarting its workers.

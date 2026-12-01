@@ -90,15 +90,19 @@ class Recovery:
                 raise ValueError("recovery receipt belongs to another handoff")
 
     def save(self):
-        fd, name = tempfile.mkstemp(prefix=".vessel-recovery.", dir=self.state)
+        self.write_state(
+            self.path,
+            json.dumps({"body": self.receipt, "sha256": digest(self.receipt)}),
+        )
+
+    def write_state(self, path, value):
+        fd, name = tempfile.mkstemp(prefix=f"{path.name}.", dir=self.state)
         try:
             with os.fdopen(fd, "w") as stream:
-                json.dump(
-                    {"body": self.receipt, "sha256": digest(self.receipt)}, stream
-                )
+                stream.write(value)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(name, self.path)
+            os.replace(name, path)
             directory = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(directory)
@@ -303,6 +307,50 @@ class Recovery:
         receipt.update(owner=self.owner, socket=str(self.socket), server=None)
         self.save()
 
+    def after_reboot(self):
+        marker = self.state / ".vessel-boot"
+        if marker.is_symlink():
+            raise ValueError(f"invalid vessel boot marker: {marker}")
+        if marker.exists():
+            if not marker.is_file():
+                raise ValueError(f"invalid vessel boot marker: {marker}")
+            previous = marker.read_text().strip()
+            if not re.fullmatch(
+                r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", previous
+            ):
+                raise ValueError(f"invalid vessel boot marker: {marker}")
+            return previous != self.boot and self.server() is None
+        if not any(self.state.glob("*.meta")) or self.server() is not None:
+            return False
+        # Older launches did not write a marker. Use their recorded kernel identities.
+        receipt = self.receipt or {}
+        server = receipt.get("replacement_server") or receipt.get("server")
+        if server and server[0] != self.boot:
+            return True
+        return any(
+            (terminal := self.worker_terminal(self.metadata(path.stem)))
+            and terminal[1] != self.boot
+            for path in self.state.glob("*.meta")
+        )
+
+    def mark_boot(self):
+        path = self.state / ".vessel-boot"
+        if not path.exists() or path.read_text().strip() != self.boot:
+            self.write_state(path, self.boot + "\n")
+
+    @staticmethod
+    def worker_terminal(meta):
+        terminal = meta.get("tmux_worker_terminal")
+        if terminal:
+            match = re.fullmatch(
+                r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):[0-9]+:[1-9][0-9]*(?::[0-9]+)?",
+                terminal,
+            )
+            if not match:
+                raise ValueError("invalid recorded worker terminal")
+            return match
+        return None
+
     def begin_stop(self, *, allow_cold=False):
         previous = self.receipt
         server = self.server()
@@ -460,25 +508,21 @@ class Recovery:
             meta = self.metadata(task)
             self.check_task(task, entry, meta)
             if entry["pane"] is None:
-                terminal = meta.get("tmux_worker_terminal")
-                if terminal:
-                    match = re.fullmatch(
-                        r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):[0-9]+:[1-9][0-9]*(?::[0-9]+)?",
-                        terminal,
+                terminal = self.worker_terminal(meta)
+                if (
+                    terminal
+                    and terminal[1] == self.boot
+                    and self.run(
+                        sys.executable,
+                        SCRIPTS / "fm-tmux-worker.py",
+                        "gone",
+                        terminal[0],
+                        check=False,
+                    ).returncode
+                ):
+                    raise ValueError(
+                        f"{task}: cannot verify the recorded worker terminal is gone"
                     )
-                    if not match or (
-                        match[1] == self.boot
-                        and self.run(
-                            sys.executable,
-                            SCRIPTS / "fm-tmux-worker.py",
-                            "gone",
-                            terminal,
-                            check=False,
-                        ).returncode
-                    ):
-                        raise ValueError(
-                            f"{task}: cannot verify the recorded worker terminal is gone"
-                        )
                 # No pane to stop. Only finish_stop can credit the vessel-wide stop.
                 continue
             current = panes.get(entry["identity"]["endpoint"], [])

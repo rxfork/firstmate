@@ -641,6 +641,7 @@ def rsync_payload(anchor, record, source, destination):
             ".lock",
             ".lock-session",
             ".lock-session.prev",
+            ".vessel-boot",
         )
     )
     filters = [
@@ -1366,14 +1367,33 @@ def main():
                 if record != read_record(anchor) or not record["anchored"]:
                     fail("vessel changed or is not anchored here; retry locally")
                 recovery = Recovery(anchor, record, lock_fd)
-                if args.if_pending and (
-                    not recovery.receipt or recovery.receipt["phase"] == "complete"
-                ):
-                    return
-                require_separate_terminal(record)
                 if args.operation == "aheadfull":
+                    rebooted = recovery.after_reboot()
+                    pending = (
+                        recovery.receipt and recovery.receipt["phase"] != "complete"
+                    )
+                    if args.if_pending and not (pending or rebooted):
+                        recovery.mark_boot()
+                        return
+                    if rebooted:
+                        # A previous boot's primary PID can now belong to another process.
+                        if vessel_processes(anchor, record, include_primary_pid=False):
+                            fail(
+                                "vessel processes are still running after reboot; run allstop before aheadfull"
+                            )
+                        recovery.begin_stop(allow_cold=True)
+                        if recovery.server() is not None:
+                            fail("tmux started during reboot recovery; retry aheadfull")
+                        recovery.stop_workers()
+                        recovery.finish_stop()
+                        # Checkpoint the boot before launching a replacement that a retry may adopt.
+                        recovery.mark_boot()
+                    else:
+                        require_separate_terminal(record)
                     recovery.resume()
+                    recovery.mark_boot()
                 else:
+                    require_separate_terminal(record)
                     recovery.begin_stop(allow_cold=True)
                     result = with_stop_confirmation(
                         lambda approved: stop_vessel(anchor, record, approved, recovery)

@@ -1494,6 +1494,42 @@ allstop_resume_replays_owned_work_once() (
   pass 'allstop migrates live legacy records; interrupted publication and concurrent resume launch one worker and preserve parked work'
 )
 
+launch_recovers_after_reboot() (
+  local world="$TMP_ROOT/reboot-launch" output boot blocker rc=0
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  boot=0a000000-0000-0000-0000-000000000000
+  # A terminal recorded before this boot must not be mistaken for a current process.
+  printf 'tmux_worker_terminal=%s:1:%s:1\n' "$boot" "$recovery_pane" >> "$FM_STATE_OVERRIDE/dirty.meta"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/live" || fail 'live launch failed'
+  [ -f "$world/live" ] && [ ! -e "$world/launches" ] || fail 'launch disturbed a reachable server'
+  kill "$recovery_server"
+  wait "$recovery_server" 2>/dev/null || true
+  rm "$recovery_socket" "$world/validation-running"
+  jq '.panes = {}' "$world/tmux.json" > "$world/next.json"
+  mv "$world/next.json" "$world/tmux.json"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- true || fail 'same-boot launch failed'
+  [ ! -e "$world/launches" ] || fail 'socket absence alone triggered recovery'
+  printf '%s\n' "$boot" > "$FM_STATE_OVERRIDE/.vessel-boot"
+  printf '%s\n' "$recovery_pane" > "$FM_STATE_OVERRIDE/.lock"
+  env -i FM_HOME="$FM_HOME" "$(command -v sleep)" 10 & blocker=$!
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" > "$world/blocked" 2>&1 || rc=$?
+  kill "$blocker" 2>/dev/null || true
+  wait "$blocker" 2>/dev/null || true
+  [ "$rc" != 0 ] && [ ! -e "$world/primary" ] && [ ! -e "$world/launches" ] || fail 'reboot recovery ignored a live vessel process'
+  assert_contains "$(< "$world/blocked")" 'vessel processes are still running' 'live process diagnostic'
+  touch "$world/fail-launch"
+  if bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" > "$world/interrupted" 2>&1; then fail 'interrupted relaunch succeeded'; fi
+  [ ! -e "$world/primary" ] || fail 'interrupted relaunch opened Pi'
+  assert_contains "$(< "$world/interrupted")" 'fixture interrupted after publishing' 'reboot recovery must reach relaunch despite a reused lock PID'
+  output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) || fail "reboot launch did not finish recovery before opening Pi: $output"
+  [ -f "$world/primary" ] && [ "$(< "$world/launches")" = dirty ] || fail 'reboot launch skipped the active worker or relaunched parked work'
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- true || fail 'repeat launch failed'
+  [ "$(< "$world/launches")" = dirty ] || fail 'repeat launch duplicated the worker'
+  [ "$(< "$TREEHOUSE_ROOT/dirty/file")" = 'unsaved edits' ] || fail 'reboot launch discarded dirty work'
+  pass 'launch detects a reboot and recovers before opening Pi without disturbing reachable workers'
+)
+
 allstop_recovers_without_the_original_server() (
   local mode world output receipt blocker stop_rc resume_rc terminal launches=dirty starts=validation old_boot=0a000000-0000-0000-0000-000000000000
   local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
@@ -1828,4 +1864,4 @@ if [ -n "${FM_TEST_ONLY:-}" ]; then
   exit
 fi
 
-fm_test_run allstop_recovers_without_the_original_server completed_backlog_refusal_does_not_block_launch arrival_resumes_workers_with_no_tmux_socket_directory sailing_reuses_verified_allstop pushing_reuses_empty_allstop dead_published_worker_can_resume_in_place replacement_now_waiting_stays_parked interrupted_resume_can_allstop_again resume_recreates_recorded_tmux_sessions stopped_vessel_refuses_scout_promotion stopped_vessel_refuses_review_resume_without_writes stale_tmux_socket_does_not_block_recovery legacy_stop_without_evidence_refuses allstop_resume_replays_owned_work_once interrupted_allstop_retains_the_original_worker host_xdg_paths_are_preserved shell_startup_does_not_poison_sailing interrupted_copy_can_retry_without_cleanup legacy_cache_records_remain_usable interrupted_initialization_resumes projects_use_main_then_master_or_skip sailing_can_cancel_without_losing_work source_stop_refusal_can_cancel_before_registration cancellation_revokes_delayed_activation opening_offers_sailing_recovery opening_initializes_and_preserves_runtime_arguments opening_refusals_do_not_launch_or_adopt_state opening_sails_new_and_registered_vessels interactive_scuttling_requires_exact_confirmation named_vessels_are_independent vessel_names_and_layout_are_validated named_vessels_sail_independently vessel_project_failures_block_launch_and_can_retry vessel_projects_clone_origins_only_when_missing scuttling_waits_for_requested_primary_cleanup scuttling_requires_confirmation_and_preserves_outside_files scuttling_refuses_live_work_and_its_own_primary scuttling_a_cache_does_not_touch_other_harbors replaced_anchor_locks_are_rejected pushing_anchors_the_destination_without_reverse_ssh pushing_retries_copy_and_activation_failures pushing_lost_activation_ack_never_overwrites_active_work pushing_rejects_conflicts_and_its_own_primary pushing_unknown_work_refuses_without_killing_it sailing_stops_registered_work_without_discarding_state unavailable_sources_report_the_payload_reason source_stop_errors_preserve_the_refusal_reason unknown_source_work_blocks_copy_without_killing_it inactive_cache_is_not_an_authoritative_source harbor_names_are_lowercase_and_unique pending_arrival_never_exports_its_cache sailing_does_not_confuse_ssh_aliases_with_multiple_holders sailing_copies_and_redirects_origin sailing_follows_hints_and_syncs_inactive_cache failed_copy_can_retry_without_launching lost_origin_ack_does_not_activate_destination sailing_falls_back_when_last_known_is_unreachable sailing_never_adopts_an_unrelated_vessel sailing_refuses_conflicting_anchored_copies sailing_refuses_source_changes_before_copy core_environment_composes_forwarding_layers unanchored_launch_is_refused local_anchor_records_options_and_preserves_argv boarding_gate_never_repairs_metadata options_and_unregistered_work_are_preserved anchor_operations_use_one_regular_lock raising_anchor_prompts_without_moving_or_deleting_work sailing_confirms_remote_process_shutdown_before_copying stale_process_approvals_never_signal_a_new_identity
+fm_test_run launch_recovers_after_reboot allstop_recovers_without_the_original_server completed_backlog_refusal_does_not_block_launch arrival_resumes_workers_with_no_tmux_socket_directory sailing_reuses_verified_allstop pushing_reuses_empty_allstop dead_published_worker_can_resume_in_place replacement_now_waiting_stays_parked interrupted_resume_can_allstop_again resume_recreates_recorded_tmux_sessions stopped_vessel_refuses_scout_promotion stopped_vessel_refuses_review_resume_without_writes stale_tmux_socket_does_not_block_recovery legacy_stop_without_evidence_refuses allstop_resume_replays_owned_work_once interrupted_allstop_retains_the_original_worker host_xdg_paths_are_preserved shell_startup_does_not_poison_sailing interrupted_copy_can_retry_without_cleanup legacy_cache_records_remain_usable interrupted_initialization_resumes projects_use_main_then_master_or_skip sailing_can_cancel_without_losing_work source_stop_refusal_can_cancel_before_registration cancellation_revokes_delayed_activation opening_offers_sailing_recovery opening_initializes_and_preserves_runtime_arguments opening_refusals_do_not_launch_or_adopt_state opening_sails_new_and_registered_vessels interactive_scuttling_requires_exact_confirmation named_vessels_are_independent vessel_names_and_layout_are_validated named_vessels_sail_independently vessel_project_failures_block_launch_and_can_retry vessel_projects_clone_origins_only_when_missing scuttling_waits_for_requested_primary_cleanup scuttling_requires_confirmation_and_preserves_outside_files scuttling_refuses_live_work_and_its_own_primary scuttling_a_cache_does_not_touch_other_harbors replaced_anchor_locks_are_rejected pushing_anchors_the_destination_without_reverse_ssh pushing_retries_copy_and_activation_failures pushing_lost_activation_ack_never_overwrites_active_work pushing_rejects_conflicts_and_its_own_primary pushing_unknown_work_refuses_without_killing_it sailing_stops_registered_work_without_discarding_state unavailable_sources_report_the_payload_reason source_stop_errors_preserve_the_refusal_reason unknown_source_work_blocks_copy_without_killing_it inactive_cache_is_not_an_authoritative_source harbor_names_are_lowercase_and_unique pending_arrival_never_exports_its_cache sailing_does_not_confuse_ssh_aliases_with_multiple_holders sailing_copies_and_redirects_origin sailing_follows_hints_and_syncs_inactive_cache failed_copy_can_retry_without_launching lost_origin_ack_does_not_activate_destination sailing_falls_back_when_last_known_is_unreachable sailing_never_adopts_an_unrelated_vessel sailing_refuses_conflicting_anchored_copies sailing_refuses_source_changes_before_copy core_environment_composes_forwarding_layers unanchored_launch_is_refused local_anchor_records_options_and_preserves_argv boarding_gate_never_repairs_metadata options_and_unregistered_work_are_preserved anchor_operations_use_one_regular_lock raising_anchor_prompts_without_moving_or_deleting_work sailing_confirms_remote_process_shutdown_before_copying stale_process_approvals_never_signal_a_new_identity
