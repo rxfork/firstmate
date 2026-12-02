@@ -35,6 +35,10 @@ The locked startup inactive-outcome scan joins that worker so a slow local curre
    A file that does not exist prints an explicit `ABSENT` marker, never confused with an empty-but-present file: absence is meaningful (`captain.md` absent means use the firstmate repo's built-in defaults, `projects.md` absent means rebuild it from the clones under `projects/`, etc.).
    The closing reminder points back to the emitted supervision block and preserves only the lock, afk, Relay, and read-once reminders.
 
+On a Pi replacement, use its reconciled direct reports rather than repeating the old pane or status-tail read.
+When the replacement labels recovery incomplete, name what could not be recovered and follow the indicated manual or targeted recovery path before fleet claims.
+`bearings` owns the verified read-only report and decision eligibility.
+
 Bootstrap detects first, asks for consent, and installs or upgrades only after the captain approves in the current session.
 Do not dispatch until the essential launch tools are present and GitHub authentication is good; presentation availability follows `bootstrap-diagnostics` and does not block nonvisual work.
 Use `gh-axi` for GitHub, `chrome-devtools-axi` for browser work, and compatible `lavish-axi` for visual decisions or reports; consult current help rather than memorizing flags.

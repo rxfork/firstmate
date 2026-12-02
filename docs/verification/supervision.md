@@ -113,6 +113,17 @@ The control case let native generation complete before prompt submission and pro
 The portable public-event regression in `tests/fm-sessionstart-nudge.test.sh` separately covers interruption, process-tree retirement, two rapid replacements, stale completion, empty output, spawn error, timeout output, truncation, ineligible stand-down, and compaction cancellation.
 Pi and pi-signed load the same tracked extension bytes; pi-signed was not installed on this host for a separate 0.84.0 live rerun.
 
+### Native Pi replacement recovery
+
+On 2026-12-02, Pi 1.7.0 and tmux 3.8 exercised native `/new` with the real startup scripts, isolated workers on a private socket, and a local test provider.
+The test checked rule delivery, worker identity, recovery of open decisions and unregistered ready results, acknowledgement of a wake already presented before replacement, and the failure and stand-down paths.
+
+```sh
+FM_PI_RECOVERY_E2E=1 bash tests/fm-pi-primary-live-e2e.test.sh
+# Pi native tmux /new: startup, first provider input, reconciliation, acknowledgement, and snapshot projection passed
+# ok - Pi 1.7.0 replacement recovery
+```
+
 ### Post-start instruction refresh
 
 The isolated real-Pi instruction-refresh regression ran on 2026-08-11 with Pi 0.84.0.

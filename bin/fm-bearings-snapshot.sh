@@ -17,8 +17,7 @@
 # for registered remote homes under one shared collection budget and may atomically
 # refresh its parent-side ledger cache. It MAY surface PR URLs already recorded in
 # task meta (recorded_prs), but performs no live GitHub discovery or checks. Live PR
-# discovery/checks happen ONLY under --include-prs; all gh coupling lives in that
-# branch and never in the canonical snapshot. The default output states explicitly
+# discovery happens only under --include-prs. The default output states explicitly
 # (the prs: line and the omitted[] surfaces) what was not requested, so an absence is
 # never ambiguous.
 #
@@ -149,7 +148,7 @@ usage: fm-bearings-snapshot.sh [--json] [--include-prs] [--fields <list>]
 Compact bearings projection over fm-fleet-snapshot.sh. TOON by default.
 Default collection performs bounded concurrent remote-ledger reads for registered
 remote homes under one shared snapshot budget and may refresh the parent-side cache.
---include-prs additionally performs live GitHub discovery and checks.
+--include-prs additionally performs repository-wide live GitHub discovery.
 
 Default fields: schema, home, generated, prs, in_flight{id,kind,state,repo,name,doing},
   secondmates{id,state,doing,provenance,freshness,age_seconds,contradiction,reason},
@@ -399,6 +398,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
       elif length > $n then (if $n == 1 then "…" else (.[:($n - 1)] + "…") end)
       else . end;
   def live_captain_call: .hold_bucket == "live";
+  def due_status_decision: .verb == "needs-decision" and (.until == null or (.until != "?" and .until <= $today));
+  def pr_in($text): [($text // "") | scan("https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")][0];
   def projected_deferred_hold:
     .hold_bucket != null and .hold_bucket != "live";
   def bounded_blocker_note($n):
@@ -447,6 +448,7 @@ MODEL=$(printf '%s' "$SNAP" | jq \
     {id, title:(.title | trunc(60)),
      blocked_by:((.unresolved_blocker_ids // []) | if length > 0 then join(",") else "-" end | trunc(120)),
      reason:(hold_gate_reason | trunc(40)), owner:$owner,
+     deferred:(.hold_bucket != null),
      filed:((.since // null) | trunc(40)),
      title_full:(.title | oneline), reason_full:(full_hold_gate_reason | oneline)};
   def gate_text($wanted):
@@ -525,7 +527,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
        | select(.backlog.current_role != "program")
        | select(.backlog.current_role != "held" or .current_state.state == "working")
        | {id, kind,
-        state: .current_state.state,
+        state: .current_state.state, activity, source:.current_state.source,
+        deferred:(.backlog | projected_deferred_hold),
         repo:(.backlog.repo // .project // null),
         name:((.backlog.title // "") as $name
               | (if ($name | test("[^[:space:]]")) then $name else .id end) | trunc(70)),
@@ -536,19 +539,30 @@ MODEL=$(printf '%s' "$SNAP" | jq \
          | $m.active_children[]?
          | {id:($m.id + "/" + .id),
             kind:(.kind // "secondmate"),
-            state:(.state // "working"),
+            state:(.state // "working"),activity:(.activity // null),source:(.source // null),deferred:false,
             repo:(.repo // null),
             name:((.name // "") as $name
                   | (if (($name | type) == "string" and ($name | test("[^[:space:]]")))
                      then $name else ($m.id + "/" + .id) end) | trunc(70)),
             doing:((.doing // .state) | trunc(90))} ]) as $in_flight_all
+  | .backlog.records as $main_backlog
   | ([ .backlog.records[]
          | . as $record
          | select(.structured and .hold_bucket != null)
          | select(($all_decisions == 1) or live_captain_call)
          | {id,key:.id,verb:"captain-hold",
             summary:hold_summary(.title; .hold_reason),
-            question:(.title + ": " + .hold_reason),owner:"(main)"} ]
+            question:(.title + ": " + .hold_reason),owner:"(main)",
+            pr_url:(.pr_url // pr_in(.hold_reason)), pr_head:null, deferred:(live_captain_call | not)} ]
+     + [ .tasks[] | select(.kind != "secondmate" and .backlog.state != "done") as $t
+         | $t.hints.open_decisions[]? | select(due_status_decision) | . as $d
+         | select(all($main_backlog[];
+             .id != ($t.id + "-decision-" + $d.key) and
+             (.id != $t.id or $d.key != "default" or .hold_bucket == null)))
+         | (pr_in(.summary) // $t.backlog.pr_url // (if $t.pr.source == "meta" then $t.pr.url else null end)) as $subject
+         | {id:$t.id,key,verb,summary:(.summary | trunc(160)),question:.summary,owner:"(main)",
+            pr_url:$subject,
+            pr_head:(if $subject == $t.pr.url then $t.pr.head else null end),deferred:false} ]
      + [ (.secondmate_current.records // [])[] as $m
          | ([ $m.decisions_open[]?
               | select(.source == "backlog" and .verb == "captain-hold")
@@ -556,7 +570,14 @@ MODEL=$(printf '%s' "$SNAP" | jq \
               | {id:($m.id + "/" + .id),key,verb,
                  summary:hold_summary((.summary // .id);
                                       (.reason // "captain decision pending")),
-                 question:(.question // ((.summary // .id) + ": " + (.reason // "captain decision pending"))),owner:$m.id} ]
+                 question:(.question // ((.summary // .id) + ": " + (.reason // "captain decision pending"))),owner:$m.id,
+                 pr_url:(.pr_url // pr_in(.question // "")), pr_head:null, deferred:(live_captain_call | not)} ]
+            + [ $m.decisions_open[]? | select(.source == "status" and due_status_decision) | . as $d
+                | select(all($m.queued[]?;
+                    .id != ($d.id + "-decision-" + $d.key) and
+                    (.id != $d.id or $d.key != "default" or .hold_bucket == null)))
+                | {id:($m.id + "/" + .id),key,verb,summary,question:(.question // .summary),owner:$m.id,
+                   pr_url:(pr_in(.question // .summary) // .pr_url),pr_head:null,deferred:false} ]
             + [ $m.queued[]?
                 | select($all_decisions == 1 and .hold_kind == "captain")
                 | select(.id as $id
@@ -567,7 +588,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
                 | {id:($m.id + "/" + .id),key:.id,verb:"captain-hold",
                    summary:hold_summary((.title // .id);
                                         (.hold_reason // "captain decision pending")),
-                   question:(.question // ((.title // .id) + ": " + (.hold_reason // "captain decision pending"))),owner:$m.id} ])[] ]) as $decisions_all
+                   question:(.question // ((.title // .id) + ": " + (.hold_reason // "captain decision pending"))),owner:$m.id,
+                   pr_url:(.pr_url // pr_in(.question // "")), pr_head:null, deferred:(live_captain_call | not)} ])[] ]) as $decisions_all
   | ([ .backlog.records[]
          | . as $record
          | select(.structured and projected_deferred_hold) ]
@@ -619,6 +641,11 @@ MODEL=$(printf '%s' "$SNAP" | jq \
        | select(($all_reports == 1) or (($rel_ids | index($r.id)) != null))
        | {id, path} ]) as $reports_all
   | ([ .tasks[] | select(.kind != "secondmate" and .pr.url != null and .pr.source == "meta") | {id, url:.pr.url} ]) as $recorded_prs_all
+  | (([ .tasks[] | select(.current_state.ready != null and .backlog.state != "done")
+        | .current_state.ready + {id,name:(.backlog.title // .id),
+            owner:"(main)",registered:(.pr.source == "meta" and .pr.url == .current_state.ready.url)} ]
+      + [ $secondmate_views[] as $m | $m.ready_outcomes[]? | . + {id:($m.id + "/" + .id),owner:$m.id} ])
+      | group_by(.url) | map(sort_by(.registered) | last)) as $ready_all
   | def filed_epoch:
       (.filed // null) as $filed
       | if ($filed | type) != "string" then null
@@ -676,7 +703,12 @@ MODEL=$(printf '%s' "$SNAP" | jq \
                  | if $all_queued == 1 then . else .[:$gates_n] end)
               | map(gate_text($f_gate_text))),
       reports: (if $all_reports == 1 then $reports_all else $reports_all[:$reports_n] end),
-      recorded_prs: (if $all_recorded_prs == 1 then $recorded_prs_all else $recorded_prs_all[:$recorded_prs_n] end)
+      ready_outcomes: (if $all_recorded_prs == 1 then $ready_all else $ready_all[:$recorded_prs_n] end),
+      recorded_prs: (if $all_recorded_prs == 1 then $recorded_prs_all else $recorded_prs_all[:$recorded_prs_n] end),
+      coverage_gaps: ([ $snap.tasks[] | select(.kind != "secondmate" and .activity == "unknown")
+                          | {id,reason:"current worker activity could not be verified"} ]
+        + [ $secondmates_all[] | select(.state == "unknown" or .freshness != "fresh")
+            | {id,reason:(if .freshness == "cached" then "current home state could not be refreshed" else .reason end)} ])
     }
   | . + (if ($unhealthy_all | length) > 0 then
            {unhealthy_endpoints:(if $all_unhealthy == 1 then $unhealthy_all else $unhealthy_all[:$unhealthy_n] end)}
@@ -701,6 +733,7 @@ MODEL=$(printf '%s' "$SNAP" | jq \
          | if $n > 0 then {surface:("main in-flight backlog item(s) have no child metadata: \($n)"), reveal:"inspect main data/backlog.md In flight vs state/*.meta"} else empty end),
         ((($snap.main_inventory.unstructured_current_count // 0)) as $n
          | if $n > 0 then {surface:("main unstructured current backlog row(s): \($n)"), reveal:"inspect main data/backlog.md In flight and Queued free-form rows"} else empty end),
+        (if ($ready_all | length) > $recorded_prs_n and $all_recorded_prs == 0 then {surface:"ready outcomes capped",reveal:"--all-recorded-prs"} else empty end),
         (if $all_in_flight == 0 and ($in_flight_all | length) > $in_flight_n then {surface:("in_flight showing \($in_flight_n) of \($in_flight_all | length)"), reveal:"--all-in-flight"} else empty end),
         (($snap.secondmate_current.records // [])[] as $m
          | ([($m.omitted // [])[] | select(.surface == "active_children") | .count] | add // 0) as $n
@@ -715,6 +748,9 @@ MODEL=$(printf '%s' "$SNAP" | jq \
          | {surface:("secondmate " + .id + " served from cached home ledger"),reveal:"inspect the home ledger publication and remote route"}),
         (([($snap.secondmate_current.records // [])[] | select(.parent_event.activity_scan.input_truncated == true or .parent_event.activity_scan.retained_truncated == true)] | length) as $n | if $n > 0 then {surface:("secondmate parent activity evidence truncated for \($n) record(s)"), reveal:"raise FM_SNAPSHOT_PARENT_ACTIVITY_LINES, FM_SNAPSHOT_PARENT_ACTIVITY_BYTES, or FM_SNAPSHOT_PARENT_ACTIVITIES"} else empty end),
         (([($snap.secondmate_current.records // [])[] | select(.parent_event.activity_scan.available == false)] | length) as $n | if $n > 0 then {surface:("secondmate parent activity evidence unavailable for \($n) record(s)"), reveal:"inspect the parent status logs"} else empty end),
+        (($snap.secondmate_current.records // [])[] as $m
+          | ($m.omitted // [])[] | select(.surface == "decisions_open" or .surface == "ready_outcomes")
+          | {surface:("secondmate " + $m.id + " " + .surface + " omitted by snapshot bound: \(.count)"),reveal:"inspect that home"}),
         (if $all_decisions == 0 and ($decisions_all | length) > $decisions_n then {surface:("decisions_open showing \($decisions_n) of \($decisions_all | length)"), reveal:"--all-decisions"} else empty end),
         (if $all_decisions == 0 and $decisions_marked_deferred > 0 then {surface:("captain holds bucketed blocked, dated, or aged: \($decisions_marked_deferred)"), reveal:"--all-decisions"} else empty end),
         (if $all_queued == 0 and ($gates_all | length) > $gates_n then {surface:("gates showing \($gates_n) of \($gates_all | length)"), reveal:"--all-queued"} else empty end),

@@ -7,6 +7,21 @@ set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+# Credential-free real startup/provider/report probe. RPC exercises the same
+# replacement lifecycle where native terminal allocation is not available.
+if [ "${FM_PI_RECOVERY_E2E:-0}" = 1 ] || [ "${FM_PI_RECOVERY_RPC_E2E:-0}" = 1 ]; then
+  args=()
+  test_tools=(pi node jq)
+  if [ "${FM_PI_RECOVERY_RPC_E2E:-0}" = 1 ]; then args=(--rpc); else test_tools+=(tmux); fi
+  fm_live_gate opt-in FM_PI_RECOVERY_E2E,FM_PI_RECOVERY_RPC_E2E "${test_tools[@]}"
+  version=$(pi --version)
+  if PROBE_PI=$(command -v pi) PROBE_TMUX=$(command -v tmux || true) node "$ROOT/tests/fixtures/fm-pi-recovery-e2e.mjs" ${args[@]+"${args[@]}"}; then
+    pass "Pi $version replacement recovery"
+    exit 0
+  fi
+  fail "Pi $version replacement recovery"
+fi
+
 fm_live_gate opt-in FM_PI_LIVE_E2E pi tmux
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

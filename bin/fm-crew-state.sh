@@ -277,21 +277,30 @@ case "$NM_TIMEOUT" in ''|*[!0-9]*) NM_TIMEOUT=10 ;; esac
 FM_CREW_STATE_RUNS_LIMIT=${FM_CREW_STATE_RUNS_LIMIT:-200}
 case "$FM_CREW_STATE_RUNS_LIMIT" in ''|*[!0-9]*) FM_CREW_STATE_RUNS_LIMIT=200 ;; esac
 SEP=' · '
+IDLE_OBSERVED=false
 
-# Emit the one canonical line and exit 0. Detail is optional.
-emit() {  # <state> <source> [detail]
+# The snapshot consumes typed readiness and an idle observation, not prose in
+# status logs or run detail. The standalone text contract stays unchanged.
+emit() {  # <state> <source> [detail] [ready-pr] [ready-head]
   local line="state: $1${SEP}source: $2"
-  [ -n "${3:-}" ] && line="$line${SEP}$3"
+  [ -z "${3:-}" ] || line="$line${SEP}$3"
+  if [ "${FM_CREW_STATE_JSON:-0}" = 1 ]; then
+    jq -n --arg state "$1" --arg source "$2" --arg detail "${3:-}" --arg raw "$line" \
+      --argjson idle "$IDLE_OBSERVED" --arg pr "${4:-}" --arg head "${5:-}" '
+      {state:$state,source:$source,detail:$detail,raw:$raw,idle_observed:$idle,
+       ready:(if $pr == "" then null else {url:$pr,head:(if $head == "" then null else $head end)} end)}'
+    exit $?
+  fi
   printf '%s\n' "$line"
   exit 0
 }
 
-emit_run() {  # <state> <detail> [pr]
+emit_run() {  # <state> <detail> [pr] [ready-pr] [ready-head]
   local detail=$2
   case "$1" in
     done|failed) [ -z "${3:-}" ] || detail="$detail${SEP}pr=$3" ;;
   esac
-  emit "$1" run-step "$detail"
+  emit "$1" run-step "$detail" "${4:-}" "${5:-}"
 }
 
 # --- meta resolution --------------------------------------------------------
@@ -349,9 +358,17 @@ fi
 # config/pr-register-scan is on, refreshes the same copy before it refuses, so
 # a read after it sees the fetched head.
 emit_ship_status_done() {  # [extra-detail]
-  local extra=${1:-} reason
-  if reason=$(fm_dod_accept_ship_done "$KIND" "$(meta_value mode)" "$WT" "$(meta_value project)" "$LOG_LINE" "$STATE" "$ID" "$META"); then
-    emit "done" status-log "$(status_line_note "$LOG_LINE")${extra:+${SEP}$extra}"
+  local extra=${1:-} reason note url='' head='' mode
+  mode=$(meta_value mode)
+  if reason=$(fm_dod_accept_ship_done "$KIND" "$mode" "$WT" "$(meta_value project)" "$LOG_LINE" "$STATE" "$ID" "$META"); then
+    note=$(status_line_note "$LOG_LINE")
+    if [ "${FM_CREW_STATE_JSON:-0}" = 1 ] && fm_dod_should_gate_ship_done "$KIND" "$mode" "$LOG_LINE" \
+      && url=$(fm_dod_ready_note_url "$note") && fm_pr_url_parse "$url"; then
+      if [ "$url" = "$(meta_value pr)" ]; then head=$(meta_value pr_head); fi
+    else
+      url=''
+    fi
+    emit "done" status-log "$note${extra:+${SEP}$extra}" "$url" "$head"
   fi
   emit blocked status-log "$reason"
 }
@@ -1336,7 +1353,7 @@ if [ "$HAVE_RUN" = 1 ]; then
       case "$outcome" in
         passed|passed-with-override) RUN_STATE="done"; RUN_DETAIL=$(passed_pr_detail) ;;
         passed-with-skips) RUN_STATE="done"; RUN_DETAIL="$(passed_pr_detail) (publication/CI verification skipped)" ;;
-        checks-passed) RUN_STATE="done"; RUN_DETAIL="checks green: PR ready for review" ;;
+        checks-passed) RUN_STATE="done"; RUN_DETAIL="checks green: PR ready for review"; RUN_CHECKS_GREEN=1 ;;
         failed)
           if nm_reclassify_failed_run_as_held_green; then :; else
             RUN_STATE=failed; RUN_DETAIL="run failed"
@@ -1388,6 +1405,7 @@ if [ "$HAVE_RUN" = 1 ]; then
             CI_LOG_STATE=$(nm_ci_checks_state)
             if [ "$CI_LOG_STATE" = green ]; then
               RUN_STATE="done"
+              RUN_CHECKS_GREEN=1
               RUN_DETAIL="checks green: PR ready for review (still monitoring for merge/close)"
               # The run's own PR URL makes this reading actionable even when
               # the worker never reported it and no pr= was recorded.
@@ -1454,9 +1472,8 @@ if [ "$HAVE_RUN" = 1 ]; then
       ;;
   esac
 
-  # Reconcile the status log. A needs-decision/blocked log line that the run-step
-  # has moved past (anything but a genuinely parked run) is deterministically
-  # stale: the gate resolved and the run resumed or finished.
+  # A run moving past its gate can supersede a legacy unkeyed ask. It does
+  # not resolve a named decision about independent work in the same lane.
   #
   # A refused or missing daemon socket is positive daemon-down evidence and
   # outranks any attributed run record, including a terminal one left behind
@@ -1492,10 +1509,10 @@ if [ "$HAVE_RUN" = 1 ]; then
             && { [ "$RUN_STATUS" = running ] || [ "$RUN_STATUS" = fixing ]; } \
             && nm_run_activity_is_recent; then
             RUN_DETAIL="$RUN_DETAIL${SEP}status-log superseded: run alive, not a daemon failure (steer reattach)"
-          else
+          elif [ "$(_fm_decision_key "$LOG_LINE")" = default ]; then
             RUN_DETAIL="$RUN_DETAIL${SEP}status-log superseded by active run"
           fi
-        else
+        elif [ "$(_fm_decision_key "$LOG_LINE")" = default ]; then
           RUN_DETAIL="$RUN_DETAIL${SEP}status-log superseded (run $RUN_STATE)"
         fi
       fi
@@ -1537,7 +1554,11 @@ if [ "$HAVE_RUN" = 1 ]; then
     esac
   fi
 
-  emit_run "$RUN_STATE" "$RUN_DETAIL" "$TERMINAL_PR"
+  READY_PR=''
+  if [ "${RUN_CHECKS_GREEN:-0}" = 1 ] && fm_pr_url_parse "$TERMINAL_PR"; then
+    READY_PR=$TERMINAL_PR
+  fi
+  emit_run "$RUN_STATE" "$RUN_DETAIL" "$TERMINAL_PR" "$READY_PR" "${RUN_HEAD:-}"
 fi
 
 # --- fallback: no run attributed to this crew ------------------------------
@@ -1609,7 +1630,7 @@ if [ "$KIND" != secondmate ]; then
   BUSY_VERDICT=$(crew_busy_verdict "$BACKEND_TARGET")
   case "${BUSY_VERDICT%% *}" in
     busy) emit working pane "harness busy (${BUSY_VERDICT#* })" ;;
-    idle) ;;
+    idle) IDLE_OBSERVED=true ;;
     *) emit unknown pane "harness state unavailable ($BUSY_VERDICT)" ;;
   esac
 fi

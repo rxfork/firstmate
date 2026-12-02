@@ -462,9 +462,10 @@ fm_backend_tmux_agent_state() {  # <target>
     *:*) ;;
     *) printf 'unreadable'; return 0 ;;
   esac
-  session=${target%%:*}
-  window=${target#*:}
-  windows=$(fm_backend_tmux_window_inventory "$session")
+  session=${target%%:*}; session=${session#=}
+  window=${target#*:}; window=${window#=}
+  target="=$session:=$window"
+  windows=$(fm_backend_tmux_window_inventory "=$session")
   inventory_status=$?
   if [ "$inventory_status" -ne 0 ]; then
     if [ "$inventory_status" -eq 2 ]; then

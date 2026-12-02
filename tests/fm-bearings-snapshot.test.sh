@@ -508,8 +508,8 @@ EOF
   printf '%s' "$json" | jq -e '
     (.secondmates | any(.[]; .id == "domain-alpha" and .state != "captain_decision"
       and (.doing | contains("release A or B") | not)))
-      and (.decisions_open | any(.owner == "domain-alpha") | not)
-  ' >/dev/null || fail "status-only child decision leaked into Bearings: $json"
+      and (.decisions_open | any(.owner == "domain-alpha" and .key == "release" and .verb == "needs-decision"))
+  ' >/dev/null || fail "keyed child decision was lost or promoted to parent activity: $json"
   canonical=$(PATH="$fakebin:$PATH" FM_HOME="$home" FM_SNAPSHOT_NOW=2026-07-11T18:00:00Z \
     "$ROOT/bin/fm-fleet-snapshot.sh" --json)
   printf '%s' "$canonical" | jq -e '
@@ -519,7 +519,7 @@ EOF
       and .endpoint.freshness == "fresh"
       and .endpoint.observed_at == "2026-07-11T18:00:00Z"
   ' >/dev/null || fail "child endpoint observation lacked bounded current freshness: $canonical"
-  pass "Bearings excludes a status-only child decision"
+  pass "Bearings includes a keyed child decision without reviving the old parent event"
 }
 
 test_structured_child_decision_reaches_captains_call() {
@@ -1531,7 +1531,7 @@ test_section_caps_and_expansion_flags() {
     (.in_flight|length) == 2 and (.decisions_open|length) == 2 and (.gates|length) == 2
     and (.reports|length) == 2 and (.recorded_prs|length) == 2 and (.unhealthy_endpoints|length) == 2
     and ([.omitted[].surface] | index("in_flight showing 2 of 5") != null)
-    and ([.omitted[].surface] | index("decisions_open showing 2 of 5") != null)
+    and ([.omitted[].surface] | index("decisions_open showing 2 of 10") != null)
     and ([.omitted[].surface] | index("gates showing 2 of 5") != null)
     and ([.omitted[].surface] | index("reports showing 2 of 5") != null)
     and ([.omitted[].surface] | index("recorded_prs showing 2 of 5") != null)
@@ -1542,7 +1542,7 @@ test_section_caps_and_expansion_flags() {
     run "$home" "$fakebin" --json --all-in-flight --all-decisions --all-queued \
       --all-reports --all-recorded-prs --all-unhealthy)
   printf '%s' "$expanded" | jq -e '
-    (.in_flight|length) == 5 and (.decisions_open|length) == 5 and (.gates|length) == 5
+    (.in_flight|length) == 5 and (.decisions_open|length) == 10 and (.gates|length) == 5
     and (.reports|length) == 5 and (.recorded_prs|length) == 5 and (.unhealthy_endpoints|length) == 5
   ' >/dev/null || fail "section expansion flags did not reveal full sets: $expanded"
   pass "all fleet-sized sections are capped with counted opt-in expansion"
@@ -2144,8 +2144,7 @@ test_captains_call_anti_leak() {
   jq -n -e --argjson bearings "$json" --argjson canonical "$canonical" '
     ([$bearings.decisions_open[].id] == ["mate/mate-decision-race"])
       and ($canonical.secondmate_current.records[] | select(.id == "mate")
-        | (.decisions_open | any(.source == "status"))
-          and (.decisions_open | any(.source == "backlog")))
+        | ([.decisions_open[].source] == ["backlog"]))
       and ([$bearings.decisions_open[].id] | index("ship-task") | not)
       and ([$bearings.decisions_open[].id] | index("scout-x") | not)
       and ([$bearings.decisions_open[].id] | index("external-wait") | not)
@@ -3515,7 +3514,33 @@ test_supplied_secondmate_questions_and_legacy_optional_fields() {
   pass "supplied secondmate questions preserve text with missing optional fields"
 }
 
+test_live_keyed_decision_survives_independent_activity() {
+  local home fakebin json
+  home=$(make_home recovery-keys)
+  fakebin=$(make_fakebin "$home")
+  mkdir -p "$home/projects/change"
+  fm_write_meta "$home/state/change.meta" "window=firstmate:fm-change" \
+    "worktree=$home/projects/change" "project=example" "harness=claude" "kind=ship" "mode=no-mistakes"
+  record_claude_state "$home/state" change busy
+  cat > "$home/state/change.status" <<'EOF'
+needs-decision [key=publish]: choose how to publish the lower layer
+needs-decision [key=resolved]: already answered
+resolved [key=resolved]: approved
+needs-decision [key=deferred] [until=2099-02-01]: not due
+working: verifying the upper layer separately
+EOF
+  : > "$home/data/backlog.md"
+  json=$(run "$home" "$fakebin" --json) || fail "could not take Bearings"
+  printf '%s' "$json" | jq -e '
+    (.in_flight | any(.id == "change" and .state == "working"))
+      and ([.decisions_open[] | {id,key,question}] == [
+        {id:"change",key:"publish",question:"choose how to publish the lower layer"}])
+  ' >/dev/null || fail "Bearings hid an open decision alongside independent activity (or revived a deferred/resolved decision)"
+  pass "Bearings preserves a keyed decision alongside independent activity but omits resolved and deferred decisions"
+}
+
 fm_test_run \
+  test_live_keyed_decision_survives_independent_activity \
   test_full_captain_questions_survive_local_and_secondmate_projection \
   test_supplied_secondmate_questions_and_legacy_optional_fields \
   test_task_teardown_during_metadata_capture_does_not_abort_snapshot \

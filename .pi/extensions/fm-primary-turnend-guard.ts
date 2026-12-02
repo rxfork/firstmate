@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -92,7 +92,11 @@ function markerNamesLiveAncestor(): boolean {
 
 function markLoaded(): void {
   if (!existsSync(state) || lockOwnership() === "other" || markerNamesLiveAncestor()) return;
-  writeFileSync(marker, `${extensionVersion}\n${process.pid}\n`);
+  try {
+    writeFileSync(marker, `${extensionVersion}\n${process.pid}\n`);
+  } catch {
+    // The marker is diagnostic; a write failure must not skip startup.
+  }
 }
 
 // Pi's session_start reasons are startup | reload | new | resume | fork, and a
@@ -144,7 +148,7 @@ const sessionstartRetireTimeoutMs = 1000;
 // One active generation owns native startup from child launch through context
 // claim. Replacement activates first, serially retires every predecessor, and
 // lets only the matching session id claim one persistent provider prerequisite.
-type SessionstartSource = "startup" | "clear" | "resume" | "fork" | "compact";
+type SessionstartSource = "startup" | "new" | "resume" | "fork" | "compact";
 type SessionstartResult =
   | { kind: "ready"; raw: string }
   | { kind: "empty" | "failed" | "ineligible" | "cancelled" };
@@ -152,10 +156,14 @@ type SessionstartMessage = {
   customType: "firstmate-sessionstart-nudge";
   content: string;
   display: false;
-  details: { kind: "session-start" };
+  details: { kind: "session-start"; replacement?: string };
 };
 type SessionstartGeneration = {
-  id: number;
+  replacement?: string;
+  arrived: boolean;
+  incomplete: boolean;
+  message?: SessionstartMessage;
+  missingDelivery?: string;
   sessionId: string;
   source: SessionstartSource;
   stopping: boolean;
@@ -168,7 +176,6 @@ type SessionstartGeneration = {
   result: Promise<SessionstartResult>;
 };
 
-let nextSessionstartGenerationId = 0;
 let activeSessionstartGeneration: SessionstartGeneration | null = null;
 
 function sessionIdFromContext(ctx: SessionStartContext): string {
@@ -289,21 +296,11 @@ function runSessionstartHook(generation: SessionstartGeneration): Promise<Sessio
     };
     const supervised = process.platform !== "win32";
     const runner = `${root}/bin/fm-sessionstart-run.sh`;
+    const args = ["--source", generation.source, "--pi-prerequisite"];
+    if (generation.replacement) args.push("--pi-generation", generation.replacement);
     const invocation = supervised
-      ? {
-          command: "node",
-          args: [
-            `${extensionDir}/lib/fm-sessionstart-supervisor.mjs`,
-            runner,
-            "--source",
-            generation.source,
-            "--pi-prerequisite",
-          ],
-        }
-      : firstmateShellInvocation(
-          runner,
-          ["--source", generation.source, "--pi-prerequisite"],
-        );
+      ? { command: "node", args: [`${extensionDir}/lib/fm-sessionstart-supervisor.mjs`, runner, ...args] }
+      : firstmateShellInvocation(runner, args);
     let child: ChildProcess;
     try {
       child = spawn(
@@ -350,7 +347,7 @@ function runSessionstartHook(generation: SessionstartGeneration): Promise<Sessio
         settle({ kind: "cancelled" });
         return;
       }
-      if (code === sessionstartIneligibleExit) {
+      if (code === sessionstartIneligibleExit && observedBytes === 0) {
         settle({ kind: "ineligible" });
         return;
       }
@@ -418,11 +415,13 @@ function createSessionstartGeneration(
 ): SessionstartGeneration {
   const previous = activeSessionstartGeneration;
   const generation: SessionstartGeneration = {
-    id: ++nextSessionstartGenerationId,
+    replacement: source === "new" ? randomUUID() : undefined,
     sessionId,
     source,
     stopping: false,
     delivered: false,
+    arrived: false,
+    incomplete: false,
     child: null,
     processGroupId: null,
     childClosed: false,
@@ -439,12 +438,47 @@ function createSessionstartGeneration(
   return generation;
 }
 
+function replacementPreferences(): string {
+  const data = process.env.FM_DATA_OVERRIDE || `${fmHome}/data`;
+  return ["captain.md", "captain-shared.md"].map((name) => {
+    const path = `${data}/${name}`;
+    try {
+      const stats = statSync(path);
+      if (stats.isFile() && stats.size <= sessionstartDeliveryBytes / 4) {
+        return `${path}\n${readFileSync(path, "utf8")}`;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return `${path}: ABSENT`;
+    }
+    return `${path}: UNREADABLE here. Read directly before work it governs.`;
+  }).join("\n\n");
+}
+
+const recoveryCaution = "Load session-start-recovery and reconcile what is missing before making fleet claims. " +
+  "In the first fleet-facing reply, explicitly say what could not be verified; report verified facts without calling the fleet empty or recovery healthy.";
+
 function sessionstartMessage(
   generation: SessionstartGeneration,
   result: SessionstartResult,
 ): SessionstartMessage | undefined {
   let raw = result.kind === "ready" ? result.raw : "";
-  if (!raw && result.kind === "failed") {
+  if (generation.replacement) {
+    if (result.kind === "ineligible") return undefined;
+    const receipt = `PI_SESSION_RECOVERY ${generation.replacement}`;
+    const end = raw.split("\n").at(-1);
+    if (end?.startsWith("PI_SESSION_RECOVERY ") && !end.startsWith(`${receipt} `)) raw = "";
+    const hasPreferences = raw.includes(`\nPI_RECOVERY_PREFERENCES ${generation.replacement}\n`);
+    if (!hasPreferences && raw.includes("\nCURRENT CAPTAIN PREFERENCES\n")) raw = "";
+    const complete = hasPreferences && end === `${receipt} complete`;
+    const partial = hasPreferences && end === `${receipt} partial`;
+    generation.incomplete = !complete;
+    if (!complete) {
+      const reason = partial ? "see the unverified stages below." : "native startup completion was not verified.";
+      const fallback = partial ? "" : ` ${sessionstartManualFallback}`;
+      raw = `RECOVERY COVERAGE INCOMPLETE - ${reason}${fallback} ${recoveryCaution}\n\n` +
+        (hasPreferences ? raw : `${replacementPreferences()}\n\n${raw}`);
+    }
+  } else if (!raw && result.kind === "failed") {
     raw = sessionstartManualFallback;
   } else if (!raw && ["startup", "clear", "compact"].includes(generation.source) &&
       result.kind === "empty") {
@@ -461,25 +495,27 @@ function sessionstartMessage(
       customType: "firstmate-sessionstart-nudge",
       content,
       display: false,
-      details: { kind: "session-start" },
+      details: { kind: "session-start", replacement: generation.replacement },
     };
   } catch {
     return undefined;
   }
 }
 
+async function matchingSessionstartResult(generation: SessionstartGeneration, ctx: SessionStartContext) {
+  const result = await generation.result;
+  if (!sessionstartGenerationIsLive(generation) || generation.sessionId !== sessionIdFromContext(ctx)) return;
+  return result;
+}
+
 async function claimSessionstartMessage(
   generation: SessionstartGeneration,
-  ctx?: SessionStartContext,
+  ctx: SessionStartContext,
 ): Promise<SessionstartMessage | undefined> {
-  const result = await generation.result;
-  if (!sessionstartGenerationIsLive(generation) || generation.delivered) return undefined;
-  const currentSessionId = ctx ? sessionIdFromContext(ctx) : "";
-  if (generation.sessionId && currentSessionId && generation.sessionId !== currentSessionId) {
-    return undefined;
-  }
+  const result = await matchingSessionstartResult(generation, ctx);
+  if (!result || generation.delivered) return;
   generation.delivered = true;
-  return sessionstartMessage(generation, result);
+  return generation.message ??= sessionstartMessage(generation, result);
 }
 
 function runGuard(): Promise<{ code: number; stderr: string }> {
@@ -546,6 +582,7 @@ function runCdCheck(command: string): Promise<{ code: number; stderr: string }> 
 
 export default function (pi: ExtensionAPI) {
   let sessionstartGeneration: SessionstartGeneration | null = null;
+  let incompleteReplyShown = false;
   let sessionstartExitListenerRegistered = false;
   const cleanupSessionstartOnProcessExit = (): void => {
     const generation = sessionstartGeneration;
@@ -580,9 +617,10 @@ export default function (pi: ExtensionAPI) {
     const reason = String((event as { reason?: unknown }).reason ?? "");
     const source = reason === "startup"
       ? startupRebuildSource(ctx) ?? "startup"
-      : { new: "clear", resume: "resume", fork: "fork" }[reason];
+      : { new: "new", resume: "resume", fork: "fork" }[reason];
     markLoaded();
     if (!source) return;
+    incompleteReplyShown = false;
     registerSessionstartExitListener();
     sessionstartGeneration = createSessionstartGeneration(
       source as SessionstartSource,
@@ -597,10 +635,53 @@ export default function (pi: ExtensionAPI) {
     return message ? { message } : undefined;
   });
 
+  // A claimed message is not proof that Pi included it. The provider context
+  // boundary checks the matching generation even on a retry that skipped preflight.
+  pi.on?.("context", async (event, ctx) => {
+    const generation = sessionstartGeneration;
+    if (!generation?.replacement || (generation.arrived && !generation.missingDelivery)) return;
+    const result = await matchingSessionstartResult(generation, ctx);
+    if (!result) return;
+    generation.arrived = true;
+    const message = generation.message ??= sessionstartMessage(generation, result);
+    if (!message) return;
+    const startupEntries = event.messages.filter((entry) => entry.role === "custom" && entry.customType === message.customType);
+    const delivered = startupEntries.find((entry) => entry.role === "custom" && entry.content === message.content);
+    const otherMessages = event.messages.filter((entry) => !startupEntries.includes(entry));
+    if (delivered) {
+      if (startupEntries.length === 1) return;
+      return { messages: [...otherMessages, delivered] };
+    }
+    generation.delivered = true;
+    generation.incomplete = true;
+    generation.missingDelivery ??= encodeFirstmateOperationalInput("session-start",
+      `RECOVERY COVERAGE INCOMPLETE - the replacement startup message was missing from provider context. ${recoveryCaution}\n\n` + message.content);
+    return { messages: [...otherMessages, {
+      role: "custom", ...message, content: generation.missingDelivery, timestamp: Date.now(),
+    }] };
+  });
+
+  pi.on?.("message_end", (event, ctx) => {
+    const generation = sessionstartGeneration;
+    if (!generation?.replacement || !generation.incomplete || !sessionstartGenerationIsLive(generation) ||
+        generation.sessionId !== sessionIdFromContext(ctx) || incompleteReplyShown || event.message.role !== "assistant" ||
+        event.message.stopReason !== "stop") return;
+    const firstText = event.message.content.find((part) => part.type === "text");
+    if (!firstText) return;
+    incompleteReplyShown = true;
+    return { message: {
+      ...event.message,
+      content: event.message.content.map((part) => part === firstText ? {
+        ...firstText, text: `Captain, recovery coverage is incomplete.\n\n${firstText.text}`,
+      } : part),
+    } };
+  });
+
   // Pi's compaction equivalent. Manual compaction is idle and auto-compaction
   // may retry without another before_agent_start, so the event keeps its
   // existing delivery path while sharing generation ownership and cancellation.
   pi.on?.("session_compact", async (_event, ctx) => {
+    if (sessionstartGeneration?.replacement && !sessionstartGeneration.arrived) return;
     registerSessionstartExitListener();
     const generation = createSessionstartGeneration("compact", sessionIdFromContext(ctx));
     sessionstartGeneration = generation;

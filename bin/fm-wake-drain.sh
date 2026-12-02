@@ -16,6 +16,8 @@
 # locked drain rotates such leftovers away before doing anything else.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
 # presentation-path locks (default 10); queue mutation locks remain blocking.
+# FM_WAKE_DRAIN_REQUIRE_PRESENTATION=1 also returns nonzero when status
+# presentation fails, without acknowledging or dropping queued rows.
 set -u
 
 SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
@@ -49,7 +51,7 @@ PRESENTED_MAX=0
 ACK_FINGERPRINTS=
 ACK_NOTICE_FINGERPRINTS=
 PRESENTATION_LOCK_TIMEOUT=${FM_STATUS_PRESENTATION_LOCK_TIMEOUT:-10}
-BRANCH_OUTCOMES_RC=0
+DRAIN_RC=0
 case "$PRESENTATION_LOCK_TIMEOUT" in ''|*[!0-9]*|0) PRESENTATION_LOCK_TIMEOUT=10 ;; esac
 
 # --- per-actor consume (docs/watcher-continuity.md "Per-actor acknowledgement") --
@@ -823,6 +825,13 @@ print_status_presentation() {  # [<deduped-raw-rows>]
   return "$rc"
 }
 
+present_status() {
+  if ! (print_status_presentation "$@"); then
+    printf 'STATUS PRESENTATION INCOMPLETE: reconcile on the next drain.\n' >&2
+    [ "${FM_WAKE_DRAIN_REQUIRE_PRESENTATION:-0}" != 1 ] || DRAIN_RC=1
+  fi
+}
+
 # shellcheck disable=SC2317,SC2329 # Invoked by trap handlers below.
 cleanup() {
   local status=$?
@@ -1012,13 +1021,13 @@ if [ ! -s "$FM_WAKE_QUEUE" ]; then
   esac
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   DRAIN_LOCK_HELD=false
-  (print_status_presentation) || true
-  print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+  present_status
+  print_branch_outcomes_section || DRAIN_RC=1
   if [ "$RECOVERY_ACK_REQUIRED" = true ]; then
     printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through 0 --recovery-generation %s\n' "${RECOVERY_MARKER_TOKEN##*:}" >&2
   fi
   assert_watcher_liveness
-  exit "$BRANCH_OUTCOMES_RC"
+  exit "$DRAIN_RC"
 fi
 
 if [ "$ACTOR" = main ]; then
@@ -1034,10 +1043,10 @@ if [ "$ACTOR" = main ]; then
     print_branch_held_notice
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     DRAIN_LOCK_HELD=false
-    (print_status_presentation) || true
-    print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+    present_status
+    print_branch_outcomes_section || DRAIN_RC=1
     assert_watcher_liveness
-    exit "$BRANCH_OUTCOMES_RC"
+    exit "$DRAIN_RC"
   fi
 fi
 
@@ -1097,7 +1106,7 @@ DRAIN_LOCK_HELD=false
 printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through %s --recovery-generation %s\n' \
   "$ACK_THROUGH" "${RECOVERY_MARKER_TOKEN##*:}" >&2
 
-(print_status_presentation "$RAW_ROWS") || true
-print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+present_status "$RAW_ROWS"
+print_branch_outcomes_section || DRAIN_RC=1
 assert_watcher_liveness
-exit "$BRANCH_OUTCOMES_RC"
+exit "$DRAIN_RC"

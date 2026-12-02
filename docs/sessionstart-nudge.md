@@ -66,8 +66,9 @@ A re-emit (`--reemit`) reprints a compact digest, with bulky sections as pointer
 
 | Source | Action | Why |
 | --- | --- | --- |
-| `startup`, `new` | Full digest | This is a true session start that has not taken the helm; Pi CLI continuations are refined to `resume` by the adapter before reaching this boundary. |
+| `startup` | Full digest | A new process takes the helm; Pi CLI continuations are refined to `resume` by the adapter. |
 | `clear`, `compact` | `--reemit` after a proven complete startup, otherwise full digest | This process normally has the helm and lost only its context, but an earlier hook may have been truncated after acquiring the lock. |
+| `new` (Pi replacement) | Same bootstrap interlock, with current home preferences inline and canonical direct-report reconciliation | The process can retain the lock and watcher while the replacement still needs a new recovery receipt. |
 | `resume`, `reload`, `fork` | Delegate to the nudge wrapper | Prior context is restored, so re-running is redundant when the lock is still ours and an instruction is enough when a new process resumed an old session. |
 | unreadable or unrecognized | Full digest | Taking the helm redundantly is cheap and idempotent; not taking it is the bug this tier exists to fix. |
 
@@ -187,7 +188,7 @@ So a truncated digest does neither of these:
 
 A fresh clone has no gitignored state directory yet.
 When the root otherwise qualifies as primary, the run wrapper creates the state directory before the unchanged scope check, so the first session takes the helm without a manual `mkdir state`.
-If that creation fails, the run wrapper prints one stderr line naming the state directory and the reason, then stands down as it would for any ineligible root.
+If state creation fails, the wrapper names the directory and reason on stderr; Pi's prerequisite sees a failure, not an intentional stand-down.
 The nudge wrapper and every other hook still stand down while the state directory is missing.
 
 The Guard Predicates section of [`turnend-guard.md`](turnend-guard.md#guard-predicates) owns marker validation, plain-checkout detection, and required Firstmate-shaped paths.
@@ -289,15 +290,17 @@ So whatever it injects must carry operational provenance, or the Ahoy skill woul
 
 For `session_start`, the extension does the following:
 
-1. It activates a session-id and monotonic-generation owner synchronously.
-2. It starts the wrapper once.
-3. It makes `before_agent_start` await that same promise before returning Pi's persistent `message` result.
+1. It activates a session-id and generation owner synchronously.
+2. It starts the wrapper once, with a unique token on `new`.
+3. It makes `before_agent_start` await that generation before returning Pi's persistent `message` result.
+4. At the first provider context boundary, a missing replacement message is added through recovery rather than treated as delivered.
 
 Replacement or shutdown stops the matching process group.
 Stale generations cannot deliver into the active session.
 
-An eligible native failure or empty result settles before the extension returns the existing exact manual instruction.
-So native and manual startup never run concurrently.
+A Pi replacement verifies its own completion receipt, not a process-level bootstrap marker or a healthy watcher.
+A failed or missing receipt uses the ordinary manual instruction and labels coverage incomplete; a partial receipt directs the missing checks to session-start recovery.
+Native and manual startup never run concurrently.
 
 An intentional gate or non-primary stand-down returns no message.
 Context-preserving sources retain their existing silent result when the current process already holds the lock.
@@ -469,6 +472,8 @@ It verifies context-preserving reopen sources for those adapters, and context-re
 
 Its separate `FM_PI_SESSIONSTART_RACE_LIVE_E2E=1` mode uses real Pi with an offline deterministic provider and a barrier-controlled `/new` digest.
 That mode proves both an immediate prompt and a completed-before-prompt control make their first provider call with exactly one native startup context and no manual execution.
+`FM_PI_RECOVERY_E2E=1 tests/fm-pi-primary-live-e2e.test.sh` runs the real startup and snapshot scripts with isolated tmux workers and a local provider.
+`FM_PI_RECOVERY_RPC_E2E=1` uses Pi RPC and a fixture endpoint inventory to verify generation, wake, and snapshot behavior without a terminal.
 
 Cursor uses the separate primary live guard named in [Cursor tests](#cursor-tests) because its source-free `sessionStart` and stop-hook park are validated together.
 

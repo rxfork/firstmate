@@ -292,6 +292,25 @@ test_run_clear_and_compact_reemit() {
   pass "run wrapper: clear and compact re-emit the digest without repeating startup sweeps"
 }
 
+test_pi_new_reloads_preferences_after_completed_startup() {
+  local root="$TMP_ROOT/pi-new-home" out
+  make_run_primary "$root"
+  mkdir -p "$root/data"
+  printf '%s\n' 'PREFERENCES=old' > "$root/data/captain.md"
+  # shellcheck disable=SC2016 # Expand in the persistent fixture Pi process.
+  out=$(pi_session '
+    run_hook_pi "$1" --source startup </dev/null >/dev/null
+    printf "%s\n" PREFERENCES=current > "$1/data/captain.md"
+    run_hook_pi "$1" --source new --pi-prerequisite --pi-generation replacement-1 </dev/null' "$root") \
+    || fail "Pi replacement failed to run startup"
+  assert_contains "$out" "$REEMIT_BANNER$root" "replacement repeated the full startup sweeps"
+  assert_contains "$out" 'PREFERENCES=current' "replacement did not deliver the current home preference inline"
+  [ "$(printf '%s\n' "$out" | grep -Fxc 'PREFERENCES=current')" = 1 ] || fail "preference appeared more than once"
+  assert_not_contains "$out" 'PREFERENCES=old' "replacement replayed the previous preference"
+  assert_contains "$out" 'PI_SESSION_RECOVERY replacement-1 complete' "replacement has no generation-bound completion proof"
+  pass "Pi new reloads the current preferences and completes for the replacement generation"
+}
+
 test_run_rebuild_forwards_source_to_drifted_instruction_refresh() {
   local root="$TMP_ROOT/run-instruction-refresh" baseline compact_out clear_out resume_out
   make_run_primary "$root"
@@ -499,9 +518,11 @@ SH
 set -u
 state=${FM_HOME:?}/state
 source_name=
+replacement=
 while [ $# -gt 0 ]; do
   case "$1" in
     --source) source_name=${2:-}; shift 2 ;;
+    --pi-generation) replacement=$2; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -513,6 +534,9 @@ printf 'launch:%s\n' "$count" >> "$state/events"
 case "$behavior" in
   success)
     printf 'GENERATION_DIGEST_%s source=%s\n' "$count" "$source_name"
+    if [ "$source_name" = new ]; then
+      printf '\nPI_RECOVERY_PREFERENCES %s\nPI_SESSION_RECOVERY %s complete\n' "$replacement" "$replacement"
+    fi
     : > "$state/completed-$count"
     ;;
   slow|timeout)
@@ -625,6 +649,8 @@ const begin = (reason, sessionId) => {
 const providerCalls = [];
 const providerCall = async (current, prompt) => {
   const preflight = await handlers.get("before_agent_start")({ prompt }, current);
+  const messages = preflight?.message ? [ { role: "custom", ...preflight.message } ] : [];
+  await handlers.get("context")({ messages }, current);
   providerCalls.push({ prompt, message: preflight?.message });
   return preflight;
 };
@@ -700,6 +726,8 @@ const newest = begin("new", "session-replaced-twice");
 const newestResult = await providerCall(newest, "newest");
 assert(newestResult?.message?.content.includes("GENERATION_DIGEST_5"), "newest replacement lost its context");
 assert((await staleCall) === undefined, "stale generation delivered after replacement");
+assert((await handlers.get("context")({ messages: [] }, stale)) === undefined,
+  "a late context callback from the old session claimed replacement delivery");
 assert(launchLines().length === 5, "rapid replacements launched the cancelled middle generation");
 assert(!startupMessages().some((message) => message.content.includes("STALE_DIGEST_4")),
   "stale completion reached model context");
@@ -767,7 +795,9 @@ assert(!providerCalls.some((call) => call.prompt === "timeout"), "timeout provid
 release(13);
 const timedResult = await timedCall;
 assert(timedResult?.message?.content.includes("STARTUP TRUNCATED - stage=bootstrap"), "timeout banner was lost");
-assert(!timedResult.message.content.includes("Run `bin/fm-session-start.sh`"), "bounded timeout incorrectly used manual fallback");
+assert(timedResult.message.content.includes("RECOVERY COVERAGE INCOMPLETE") &&
+  timedResult.message.content.includes("Run `bin/fm-session-start.sh`"),
+  "bounded timeout was not distinguished from completed startup");
 
 plan(14, "truncate");
 const truncated = begin("new", "session-truncated");
@@ -797,6 +827,15 @@ await compactPending;
 assert(sent.length === 1, "cancelled compaction delivered stale context");
 await waitDead(compactPid, "shutdown left the compaction child alive");
 await waitDead(compactGrandchild, "shutdown left a compaction grandchild alive");
+
+plan(17, "success");
+const dropped = begin("new", "session-delivery-dropped");
+await handlers.get("before_agent_start")({ prompt: "watcher first" }, dropped);
+const provider = await handlers.get("context")({ messages: [] }, dropped);
+assert(provider?.messages.length === 1 && provider.messages[0].content.includes("GENERATION_DIGEST_17") &&
+  provider.messages[0].content.includes("missing from provider context"),
+  "lost before-agent-start delivery did not invoke the recovery path at provider input");
+await handlers.get("session_shutdown")({ reason: "quit" }, dropped);
 JS
   ) || status=$?
   expect_code 0 "$status" "Pi session-start generation prerequisite"
@@ -1105,7 +1144,13 @@ test_run_reports_a_state_dir_it_cannot_create() {
   assert_contains "$(cat "$err_file")" \
     "startup could not create the state directory $root/state: Permission denied" \
     "a failed state dir creation did not say what failed and why"
-  pass "run wrapper: a fresh primary that cannot create its state dir says so on stderr, then stands down"
+  # A state-path failure is not the explicit Pi ineligibility result.
+  : > "$root/state"
+  status=0
+  out=$(run_hook "$root" --source new --pi-prerequisite --pi-generation blocked-state 2>"$err_file") || status=$?
+  expect_code 1 "$status" "Pi sees startup failure when its state path cannot be used"
+  [ -z "$out" ] || fail "a failed Pi prerequisite returned a digest"
+  pass "run wrapper: state creation failure stays compatible for ordinary hooks and is not a Pi stand-down"
 }
 
 test_run_reports_a_failed_session_start_as_digest_text() {
@@ -1130,6 +1175,7 @@ test_namespace_pid1_lock_holder_is_silent
 test_opencode_plugin_delivers_exact_nudge_once
 test_run_startup_runs_the_full_digest
 test_run_clear_and_compact_reemit
+test_pi_new_reloads_preferences_after_completed_startup
 test_run_rebuild_forwards_source_to_drifted_instruction_refresh
 test_run_compact_without_completion_refreshes_before_finishing_startup
 test_run_clear_without_completion_finishes_startup

@@ -142,9 +142,11 @@ SH
 set -u
 record=${FM_LIVE_RECORD:?}
 source=
+replacement=
 while [ $# -gt 0 ]; do
   case "$1" in
     --source) source=${2:-}; shift 2 || exit 0 ;;
+    --pi-generation) replacement=$2; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -164,6 +166,9 @@ if [ -n "${FM_LIVE_DETACH_MARKER:-}" ]; then
   "$(dirname "$0")/fm-startup-network.sh" start --locked 0 --harvest-pid $$ >/dev/null 2>&1 || true
 fi
 printf 'FMHOOKTOKEN-%s-%s-%s\n' "$source" "$(grep -c . "$record" | tr -d ' ')" "${FM_LIVE_NONCE:?}"
+if [ -n "$replacement" ]; then
+  printf 'PI_RECOVERY_PREFERENCES %s\nPI_SESSION_RECOVERY %s complete\n' "$replacement" "$replacement"
+fi
 exit 0
 SH
   chmod +x "$lab/bin/fm-sessionstart-run.sh"
@@ -232,7 +237,7 @@ probe_process_opens() {  # <harness> <version> <lab> <expect-resume> <cold-argv.
   [ -n "$source" ] \
     || fail "$harness $version: a context-preserving reopen invoked no session-open hook at all"
   case "$source" in
-    clear|compact)
+    clear|new|compact)
       fail "$harness $version: a context-preserving reopen reported source '$source', so the run tier would skip sweeps that never ran"
       ;;
   esac
@@ -327,7 +332,7 @@ probe_context_reset() {  # <harness> <version> <lab> <clear-command> <launch-arg
 # --- real Pi provider prerequisite -------------------------------------------
 #
 # This is the end-user `/new` path, not an SDK simulation. A barrier holds the
-# native clear digest open while the first prompt is submitted. The local
+# native replacement digest open while the first prompt is submitted. The local
 # provider would deterministically request the manual startup command if that
 # first payload lacked native context, reproducing the historical duplicate.
 # The fixed path must make no provider call before release and must expose one
@@ -362,13 +367,15 @@ SH
 set -u
 state=${FM_HOME:?}/state
 source_name=
+replacement=
 while [ $# -gt 0 ]; do
   case "$1" in
     --source) source_name=${2:-}; shift 2 ;;
+    --pi-generation) replacement=$2; shift 2 ;;
     *) shift ;;
   esac
 done
-if [ "$source_name" != clear ]; then
+if [ "$source_name" != new ]; then
   printf 'INITIAL_STARTUP source=%s\n' "$source_name"
   exit 0
 fi
@@ -377,6 +384,7 @@ printf 'clear-start:%s:%s\n' "$count" "$$" >> "$state/events"
 : > "$state/native-started-$count"
 while [ ! -f "$state/release-native-$count" ]; do sleep 0.02; done
 printf 'RACE_NATIVE generation=%s\n' "$count"
+printf 'PI_RECOVERY_PREFERENCES %s\nPI_SESSION_RECOVERY %s complete\n' "$replacement" "$replacement"
 : > "$state/native-completed-$count"
 printf 'clear-complete:%s:%s\n' "$count" "$$" >> "$state/events"
 SH

@@ -60,14 +60,13 @@
 #     fm-classify-lib.sh owns the optional emission-time field, and only the
 #     age derived from it is published here. A future event time leaves that age
 #     unknown rather than clamped to zero.
-#     hints.open_decisions is the keyed open-decision set returned by
-#     fm-classify-lib.sh's authoritative status_open_decisions fold and reconciled
-#     against current_state; hints.pending_decision and hints.blocked_event are
-#     booleans derived from that set.
-#     endpoint.exists is the cheap local backend endpoint-presence read.
-#     endpoint.agent_alive is populated for local secondmates only, where it is
-#     useful return-channel supervision data; remote secondmates use "unknown"
-#     without a probe, and other tasks use "not_checked".
+#     hints.open_decisions preserves canonical named decisions independently of
+#     activity (fm-classify-lib.sh); a legacy default ask can be superseded.
+#     activity is active, waiting, ready, finished, or unknown. Only semantic
+#     observations or attributed validation prove activity; old log text does not.
+#     current_state.ready names an attributed PR outcome before PR registration.
+#     Tmux endpoint liveness and presence are verified by its recorded target;
+#     remote secondmate endpoints are explicitly not sampled here.
 #   scout_reports[]: present data/<id>/report.md pointers.
 #   main_inventory: {valid,reason,orphan_in_flight[],unstructured_current_count} -
 #     main-home current-inventory checks shared with secondmate_home_summary_json
@@ -240,10 +239,14 @@ usage() {
   cat <<'EOF'
 usage: fm-fleet-snapshot.sh --json
        fm-fleet-snapshot.sh --secondmate-home-summary
+       fm-fleet-snapshot.sh --local-recovery
 
 Print a structured snapshot of the firstmate fleet.
 JSON is the stable machine-readable output contract. The default snapshot
 refreshes only its parent-side remote-summary cache as an observational side effect.
+
+--local-recovery reads only the current home's task observations and inventory.
+It skips remote collection, contribution coverage and forge reads.
 
 --contribution-input emits the canonical local backlog/tasks ownership pair only,
 without worker observations or cross-home collection.
@@ -300,6 +303,7 @@ OUTPUT_MODE=json
 case "${1:---json}" in
   --json) ;;
   --secondmate-home-summary) OUTPUT_MODE=secondmate-home-summary ;;
+  --local-recovery) OUTPUT_MODE=local-recovery ;;
   --contribution-input) OUTPUT_MODE=contribution-input ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
@@ -331,38 +335,26 @@ last_nonempty_line() {  # <file>
 # snapshot without limit. Remote secondmate endpoint liveness is never read here.
 # A local read that hits the bound folds to state unknown.
 crew_state_json() {  # <id> [<captured-meta>] [<captured-status>]
-  local id=$1 captured_meta=${2:-} captured_status=${3:-} raw rest state source detail sep
-  raw=$(
+  local id=$1 captured_meta=${2:-} captured_status=${3:-} observed
+  if observed=$(
     fm_run_timed "$FM_SNAPSHOT_CREW_STATE_TIMEOUT" \
       env FM_ROOT_OVERRIDE="$FM_ROOT" \
       FM_HOME="$FM_HOME" \
       FM_STATE_OVERRIDE="$STATE" \
       FM_CREW_STATE_META_OVERRIDE="$captured_meta" \
       FM_CREW_STATE_STATUS_OVERRIDE="$captured_status" \
+      FM_CREW_STATE_JSON=1 FM_CREW_STATE_NO_FORGE=1 FM_DOD_OBSERVE_ONLY=1 \
       FM_DATA_OVERRIDE="$DATA" \
       FM_PROJECTS_OVERRIDE="$PROJECTS" \
       FM_CONFIG_OVERRIDE="$CONFIG" \
-      "$SCRIPT_DIR/fm-crew-state.sh" "$id" 2>/dev/null || true
-  )
-  raw=$(printf '%s\n' "$raw" | head -1)
-  sep=' · '
-  state=unknown
-  source=none
-  detail=
-  case "$raw" in
-    state:\ *"$sep"source:\ *)
-      rest=${raw#state: }
-      state=${rest%%"$sep"source: *}
-      rest=${rest#*"$sep"source: }
-      case "$rest" in
-        *"$sep"*) source=${rest%%"$sep"*}; detail=${rest#*"$sep"} ;;
-        *) source=$rest ;;
-      esac
-      ;;
-  esac
-  jq -n --arg raw "$raw" --arg state "$state" --arg source "$source" --arg detail "$detail" \
-    '{state:$state,source:$source,detail:$detail,raw:$raw}'
+      "$SCRIPT_DIR/fm-crew-state.sh" "$id" 2>/dev/null
+  ) && jq -e 'type == "object" and (.state | type == "string")' >/dev/null <<< "$observed"; then
+    printf '%s\n' "$observed"
+  else
+    jq -n '{state:"unknown",source:"none",detail:"task state could not be verified",raw:""}'
+  fi
 }
+
 
 status_event_json() {  # <observed-status-log> [<contract-path>]
   local log=$1 path=${2:-$1} present=0 raw='' verb='' note='' epoch=null age=null
@@ -642,7 +634,7 @@ snapshot_task_generation_is_current() {  # <captured-meta> <id>
 prefetch_task_observations() {  # <meta> <id>
   local meta=$1 id=$2 remote_host current_file endpoint_file current_pid='' current_rc=0
   local status_log status_capture report_path report_capture open_file
-  local kind backend target endpoint_exists=null agent_alive=not_checked generation_current=1
+  local kind backend target endpoint_verdict endpoint_exists=null agent_alive=not_checked generation_current=1
   remote_host=$(meta_value "$meta" remote_host)
   current_file="$SNAPSHOT_TASK_DIR/$id.json"
   endpoint_file="$SNAPSHOT_TASK_DIR/$id.endpoint"
@@ -669,14 +661,28 @@ prefetch_task_observations() {  # <meta> <id>
     current_pid=$!
     backend=$(fm_backend_of_meta "$meta")
     target=$(fm_backend_target_of_meta "$meta")
-    if [ -n "$target" ]; then
-      if fm_backend_target_exists "$backend" "$target" "fm-$id" >/dev/null 2>&1; then
-        endpoint_exists=true
-      else
-        endpoint_exists=false
+    if [ "$backend" = tmux ] && [[ "$target" != ?*":fm-$id" ]]; then
+      # Do not accept an unscoped window or let tmux fall back to the active pane.
+      agent_alive=unknown
+    elif [ -n "$target" ]; then
+      if [ "$backend" = tmux ] || [ "$kind" = secondmate ] || [ "$OUTPUT_MODE" = local-recovery ]; then
+        # shellcheck disable=SC2016 # Inner Bash expands its own positional arguments.
+        endpoint_verdict=$(fm_run_timed "$FM_SNAPSHOT_CREW_STATE_TIMEOUT" bash -c '
+          . "$1"; fm_backend_agent_state "$2" "$3"
+        ' _ "$SCRIPT_DIR/fm-backend.sh" "$backend" "$target" 2>/dev/null) || endpoint_verdict=unreadable
+        case "$endpoint_verdict" in
+          alive|dead) endpoint_exists=true; agent_alive=$endpoint_verdict ;;
+          missing) endpoint_exists=false; agent_alive=dead ;;
+          ambiguous) endpoint_exists=true; agent_alive=unknown ;;
+          *) agent_alive=unknown ;;
+        esac
       fi
-      if [ "$kind" = secondmate ]; then
-        agent_alive=$(fm_backend_agent_alive "$backend" "$target" 2>/dev/null || printf unknown)
+      if [ "$backend" != tmux ] && [ "$endpoint_exists" = null ]; then
+        if fm_backend_target_exists "$backend" "$target" "fm-$id" >/dev/null 2>&1; then
+          endpoint_exists=true
+        else
+          endpoint_exists=false
+        fi
       fi
     fi
   else
@@ -688,7 +694,7 @@ prefetch_task_observations() {  # <meta> <id>
   # The whole-stream open-decision fold costs time proportional to the task's
   # status history, so it runs here while the bounded current-state read is
   # still outstanding rather than after every read has finished.
-  status_open_decisions "$status_capture" "$kind" > "$open_file" || current_rc=1
+  status_open_decisions "$status_capture" "$kind" with-until > "$open_file" || current_rc=1
   [ -z "$current_pid" ] || wait "$current_pid" || current_rc=1
   # All mutable observations must belong to the metadata generation captured in
   # the manifest. If teardown/relaunch raced any read, discard the whole sample.
@@ -815,34 +821,20 @@ task_json_row() {  # <captured-meta> <id>
     printf '%s' "$current_json" | jq -r '[.state // "", .source // ""] | @tsv'
   )
 
-  # Durable keyed open-decision set: the worker folded the WHOLE status stream
-  # (fm-classify-lib.sh's status_open_decisions) so a later unrelated event can
-  # never mask a still-open captain decision. The set is derived purely from the
-  # keyed fold - never from report bodies or decision-like prose - and then
-  # reconciled against the crew LIFECYCLE, which only clears a stale decision the
-  # crew has provably moved past. Two lifecycle signals clear it, neither of which
-  # reads any report content:
-  #   - a live activity read (run-step or busy pane) that is working/done, so a
-  #     crew that resumed past a gate is not still reported as parked; and
-  #   - a TERMINAL done/failed state on a single-owner task (scout or ship), whose
-  #     deliverable is its report or PR, so a COMPLETED scout surfaces only as a
-  #     report POINTER, never as a reopened pending decision.
-  # Secondmates are excluded from lifecycle clearing: they are persistent and
-  # multiplex many concerns onto one stream, so activity on one concern must
-  # never clear another concern's keyed decision. A parked/blocked state, or a
-  # non-authoritative status-log/none read on a still-live task, keeps the fold's
-  # open decision surfacing.
+  # Only a legacy unkeyed ask is superseded by observed progress. A different
+  # validation or busy pane cannot resolve a named decision in the durable fold.
   open_decisions_tsv=$(<"$SNAPSHOT_TASK_DIR/$id.open-decisions") || return 1
-  if [ "$kind" != secondmate ] && \
-     { { { [ "$current_source" = run-step ] || [ "$current_source" = pane ]; } \
-         && [ "$current_state" != parked ] && [ "$current_state" != blocked ]; } \
-       || { [ "$current_state" = "done" ] || [ "$current_state" = "failed" ]; }; }; then
-    open_decisions_tsv=""
+  local suppress_default=false
+  if [ "$kind" != secondmate ]; then
+    case "$current_state:$current_source" in
+      working:pane|working:run-step|done:*|failed:*) suppress_default=true ;;
+    esac
   fi
-  open_decisions_json=$(printf '%s' "$open_decisions_tsv" | jq -R -s '
+  open_decisions_json=$(printf '%s' "$open_decisions_tsv" | jq -Rs --argjson suppress_default "$suppress_default" '
     [ splits("\n") | select(length > 0)
-      | (capture("^(?<key>[^\t]*)\t(?<verb>[^\t]*)\t(?<summary>.*)$")?)
-      | select(. != null) ]')
+      | capture("^(?<key>[^\t]*)\t(?<verb>[^\t]*)\t(?<until>[^\t]*)\t(?<summary>.*)$")
+      | select(($suppress_default and .key == "default") | not)
+      | .until |= if . == "-" then null else . end ]') || return 1
   pending_decision=$(printf '%s' "$open_decisions_json" | jq 'if any(.[]; .verb == "needs-decision") then 1 else 0 end')
   blocked_event=$(printf '%s' "$open_decisions_json" | jq 'if any(.[]; .verb == "blocked") then 1 else 0 end')
 
@@ -926,6 +918,16 @@ task_json_row() {  # <captured-meta> <id>
                 elif $agent_alive == "alive" or $agent_alive == "dead" then $agent_alive
                 else "unknown" end),
         observed_at:$observed_at,freshness:"fresh"},
+      activity:(if $current_state.ready != null then "ready"
+        elif $current_state.source == "run-step" and $current_state.state == "working" then "active"
+        elif $current_state.state == "done" or $current_state.state == "failed" then "finished"
+        elif $current_state.source == "review-park" then "waiting"
+        elif ($agent_alive == "dead" or $endpoint_exists == false) then "unknown"
+        elif $current_state.source == "pane" and $current_state.state == "working"
+          and (if $backend == "tmux" then $agent_alive == "alive" else $endpoint_exists == true end) then "active"
+        elif $current_state.source == "run-step" and $current_state.state == "parked" then "waiting"
+        elif $agent_alive == "alive" and ($kind == "secondmate" or $current_state.idle_observed or $current_state.state == "paused") then "waiting"
+        else "unknown" end),
       pr:{url:($pr | if . == "" then null else . end),source:$pr_source,head:($pr_head | if . == "" then null else . end)},
       hints:{
         pending_decision:$pending_decision,
@@ -1034,7 +1036,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
              question:(.title + ": " + .hold_reason),
             hold_until:(.hold_until // null),
             hold_bucket:(.hold_bucket // null),
-            hold_age_days:(.hold_age_days // null),source:"backlog"} ]) as $captain_holds_all
+            hold_age_days:(.hold_age_days // null),pr_url,source:"backlog"} ]) as $captain_holds_all
     | ([ $backlog.records[]? | select(landed_record)
          | {id:(.id | trunc(120)),title:(.title | trunc(120)),
             kind:((.kind // null) | if . == null then null else trunc(40) end),
@@ -1083,11 +1085,20 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
          | {id,kind,state:.current_state.state,
             repo:(($work.repo // .project // null) | if . == null then null else trunc(120) end),
             name:(($work.title // null) | if . == null then null else trunc(70) end),
-            source:.current_state.source,
+            source:.current_state.source,activity,
             doing:((.current_state.detail // "") | trunc(120))} ]) as $active_all
     | ($captain_holds_all
        + ([ $tasks[] as $t | ($t.hints.open_decisions // [])[]
-            | {id:$t.id,key,verb,summary:(.summary | trunc(160)),reason:null,source:"status"} ])) as $decisions_all
+            | . as $d
+            | select(all($queued_all[];
+                (.id != ($t.id + "-decision-" + $d.key) and
+                 (.id != $t.id or $d.key != "default" or .hold_bucket == null))))
+            | {id:$t.id,key,verb,summary:(.summary | trunc(160)),question:.summary,until,
+               pr_url:(if $t.pr.source == "meta" then $t.pr.url else null end),reason:null,source:"status"} ])) as $decisions_all
+    | ([ $tasks[] | select(.current_state.ready != null) | . as $t
+         | ([$backlog.records[] | select(.id == $t.id)] | .[0]) as $work
+         | .current_state.ready + {id,name:($work.title // .id),
+              registered:(.pr.source == "meta" and .pr.url == .current_state.ready.url)} ]) as $ready_all
     | ([ $queued_all[]
          | select((.unresolved_blocker_ids | length) > 0 or (.hold_reason != null and .hold_kind != null))
          | {id:(.id | trunc(120)),title:(.title | trunc(90)),
@@ -1136,6 +1147,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         invalidity:$invalidity,
         state:$state,
         active_children:$active_all[:$child_n],
+        ready_outcomes:$ready_all[:$child_n],
         decisions_open:$decisions_all[:$decisions_n],
         holds:$holds_all[:$queued_n],
         queued:([$queued_all[] | {id:(.id | trunc(120)),title:(.title | tostring | gsub("\\s+"; " ")),
@@ -1148,7 +1160,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
           hold_kind:((.hold_kind // null) | if . == null then null else trunc(40) end),
           hold_until:((.hold_until // null) | if . == null then null else trunc(40) end),
           hold_bucket:(.hold_bucket // null),
-          hold_age_days:(.hold_age_days // null),
+          hold_age_days:(.hold_age_days // null),pr_url,
           captain_actionable:(.captain_actionable // false),
           repo:((.repo // null) | if . == null then null else trunc(120) end),
           kind:((.kind // null) | if . == null then null else trunc(40) end),
@@ -1169,6 +1181,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         },
         omitted:[
           (if ($active_all | length) > $child_n then {surface:"active_children",count:(($active_all | length) - $child_n)} else empty end),
+          (if ($ready_all | length) > $child_n then {surface:"ready_outcomes",count:(($ready_all | length) - $child_n)} else empty end),
           (if ($decisions_all | length) > $decisions_n then {surface:"decisions_open",count:(($decisions_all | length) - $decisions_n)} else empty end),
           (if ($queued_all | length) > $queued_n then {surface:"queued",count:(($queued_all | length) - $queued_n)} else empty end),
           (if ($tasks | length) > $child_n then {surface:"endpoints",count:(($tasks | length) - $child_n)} else empty end),
@@ -1913,7 +1926,7 @@ secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
          provenance:{selected:"structured-home",structured_home:$home,summary_source:$summary_source,summary_valid:$summary_valid,
            trust:(if $summary_valid then "complete" else "partial-structured" end),parent_event_role:"historical-only"},
          freshness:{status:$summary_freshness,observed_at:$observed,age_seconds:$summary_age},
-         active_children:$summary.active_children,
+         active_children:$summary.active_children,ready_outcomes:($summary.ready_outcomes // []),
          decisions_open:$summary.decisions_open,holds:$summary.holds,queued:$summary.queued,
          contributions:($summary.contributions // null),
          landed:$summary.landed,endpoints:$summary.endpoints,counts:$summary.counts,omitted:$summary.omitted,
@@ -2029,6 +2042,10 @@ if [ "$OUTPUT_MODE" = contribution-input ]; then
   jq -n --slurpfile backlog "$contribution_input_dir/backlog.json" --slurpfile tasks "$contribution_input_dir/tasks.json" '{backlog:$backlog[0],tasks:$tasks[0]}' || { echo "fm-fleet-snapshot: contribution input assembly failed" >&2; exit 1; }
   exit 0
 fi
+if [ -e "$STATE" ] && { [ ! -d "$STATE" ] || [ ! -r "$STATE" ] || [ ! -x "$STATE" ]; }; then
+  echo "fm-fleet-snapshot: home state is unreadable: $STATE" >&2
+  exit 1
+fi
 prefetch_task_current_states || { echo "fm-fleet-snapshot: task observation failed" >&2; exit 1; }
 TASKS_JSON=$(task_json_lines) || { echo "fm-fleet-snapshot: task snapshot failed" >&2; exit 1; }
 
@@ -2044,6 +2061,13 @@ printf '%s\n' "$BACKLOG_JSON" > "$BACKLOG_JSON_FILE" \
   || { echo "fm-fleet-snapshot: temporary backlog file write failed" >&2; exit 1; }
 printf '%s\n' "$TASKS_JSON" > "$TASKS_JSON_FILE" \
   || { echo "fm-fleet-snapshot: temporary task file write failed" >&2; exit 1; }
+
+if [ "$OUTPUT_MODE" = local-recovery ]; then
+  main_inventory_json "$BACKLOG_JSON_FILE" "$TASKS_JSON_FILE" > "$MAIN_INVENTORY_JSON_FILE" || exit 1
+  jq -n --arg home "$FM_HOME" --slurpfile tasks "$TASKS_JSON_FILE" --slurpfile inventory "$MAIN_INVENTORY_JSON_FILE" \
+    '{home:$home,tasks:$tasks[0],main_inventory:$inventory[0]}'
+  exit $?
+fi
 
 CONTRIBUTIONS_JSON_FILE="$JSON_TRANSPORT_DIR/contributions.json"
 CONTRIBUTION_TASKS_JSON=$(contribution_tasks_json) \

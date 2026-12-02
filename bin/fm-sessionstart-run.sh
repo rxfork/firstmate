@@ -11,7 +11,7 @@
 # discretion - the helm is taken before the model's first turn, whatever the
 # first turn is.
 #
-# Usage: fm-sessionstart-run.sh [--source <source>] [--pi-prerequisite]
+# Usage: fm-sessionstart-run.sh [--source <source>] [--pi-prerequisite] [--pi-generation <id>]
 #   --source  The harness's own session-open source. When omitted, the source is
 #             read from a Claude/Codex-shaped JSON hook payload on stdin
 #             (the `source` field). An unreadable or unrecognized source is
@@ -20,12 +20,13 @@
 #   --pi-prerequisite
 #             Internal Pi extension mode. An intentional gate/scope stand-down
 #             exits 3 so provider preflight can distinguish it from an eligible
-#             native attempt that settled without output. Every ordinary hook
-#             invocation retains the always-zero compatibility contract below.
+#             native attempt that failed. Scope or state errors are not stand-downs.
+#   --pi-generation  Replacement delivery token, echoed only by the current
+#                    digest. The process-level bootstrap marker is not its receipt.
 #
 # Source routing (see docs/sessionstart-nudge.md for the per-harness names):
-#   startup, new            full digest - this process has not taken the helm
-#   clear, compact          `--reemit` digest only when this lock owner recorded
+#   startup                 full digest - this process has not taken the helm
+#   clear, new, compact     `--reemit` digest only when this lock owner recorded
 #                           a completed full startup; otherwise a full digest,
 #                           so a startup killed mid-sweep is finished first
 #   resume, reload, fork    delegate to the nudge wrapper. Prior context is
@@ -64,6 +65,7 @@ COMPLETION_FILE="$STATE/.session-start-complete"
 
 SOURCE=
 PI_PREREQUISITE=0
+unset FM_PI_STARTUP_GENERATION
 while [ $# -gt 0 ]; do
   case "$1" in
     --source)
@@ -74,6 +76,11 @@ while [ $# -gt 0 ]; do
       ;;
     --source=*) SOURCE=${1#--source=}; shift ;;
     --pi-prerequisite) PI_PREREQUISITE=1; shift ;;
+    --pi-generation)
+      case "${2:-}" in ''|*[!A-Za-z0-9._-]*) exit 2 ;; esac
+      export FM_PI_STARTUP_GENERATION=$2
+      shift 2
+      ;;
     *) shift ;;
   esac
 done
@@ -90,14 +97,18 @@ stand_down() {
 # they do not own. Pi's preflight-only status preserves that intentional silence
 # without mistaking it for a failed eligible attempt that needs the manual nudge.
 fm_is_gate_agent "$FM_ROOT" && stand_down
-if [ ! -d "$STATE" ] && fm_primary_root_matches "$FM_ROOT"; then
-  if ! MKDIR_ERR=$(mkdir -p "$STATE" 2>&1); then
-    printf 'fm-sessionstart-run: startup could not create the state directory %s: %s\n' \
-      "$STATE" "${MKDIR_ERR##*: }" >&2
-    stand_down
-  fi
+SCOPE_RC=0
+fm_primary_root_matches "$FM_ROOT" || SCOPE_RC=$?
+case "$SCOPE_RC" in
+  0) ;;
+  1) stand_down ;;
+  *) exit "$PI_PREREQUISITE" ;;
+esac
+if [ ! -d "$STATE" ] && ! MKDIR_ERR=$(mkdir -p "$STATE" 2>&1); then
+  printf 'fm-sessionstart-run: startup could not create the state directory %s: %s\n' \
+    "$STATE" "${MKDIR_ERR##*: }" >&2
+  exit "$PI_PREREQUISITE"
 fi
-fm_primary_scope_matches "$FM_ROOT" "$STATE" || stand_down
 
 session_start_completed() {
   local lock_pid completion_pid
@@ -141,15 +152,14 @@ case "$SOURCE" in
   resume|reload|fork)
     exec "$SCRIPT_DIR/fm-sessionstart-nudge.sh"
     ;;
-  clear|compact)
-    if session_start_completed; then
-      "$SCRIPT_DIR/fm-session-start.sh" --reemit --source "$SOURCE" || true
-    else
-      "$SCRIPT_DIR/fm-session-start.sh" --source "$SOURCE" || true
-    fi
-    ;;
-  *)
-    "$SCRIPT_DIR/fm-session-start.sh" --source "$SOURCE" || true
+esac
+START_ARGS=(--source "$SOURCE")
+case "$SOURCE" in
+  clear|new|compact)
+    if session_start_completed; then START_ARGS+=(--reemit); fi
     ;;
 esac
+START_RC=0
+"$SCRIPT_DIR/fm-session-start.sh" "${START_ARGS[@]}" || START_RC=$?
+[ "$PI_PREREQUISITE" = 0 ] || [ "$START_RC" = 0 ] || exit 1
 exit 0

@@ -908,9 +908,7 @@ fm_dod_local_done_head() {  # <meta>
   case ${#value} in 40|64) printf '%s\n' "$value" ;; *) return 1 ;; esac
 }
 
-# Latch the head before reporting readiness, not at landing time. Snapshot
-# callers may supply captured meta; compare it with the live record under the
-# existing control/meta locks before publishing to the live owner only. A caller
+# Latch the head before reporting readiness, not at landing time. A caller
 # already holding the live meta lock passes meta-locked and retains its locks.
 fm_dod_pin_local_done_head() (  # <state> <id> <meta> <sha> <captured-meta> [meta-locked]
   local state=$1 id=$2 meta=$3 sha=$4 captured=$5 script_dir live control='' lock='' tmp='' pinned
@@ -1198,7 +1196,7 @@ fm_dod_accept_ship_done() {  # <kind> <mode> <worktree> <project> <line> [<state
       no-mistakes|'')
         fm_dod_nm_custody_returned "$wt" || return 1 ;;
     esac
-    if fm_dod_gerrit_change_carries_head "$wt" "$url"; then
+    if [ "${FM_DOD_OBSERVE_ONLY:-0}" != 1 ] && fm_dod_gerrit_change_carries_head "$wt" "$url"; then
       return 0
     fi
     printf '%s\n' "named head $sha is not the published content of $url: the change's current patch set does not carry this copy's HEAD tree, or it could not be read"
@@ -1206,6 +1204,11 @@ fm_dod_accept_ship_done() {  # <kind> <mode> <worktree> <project> <line> [<state
   fi
   if fm_dod_named_head_reachable_outside_worktree "$wt" "$project" "$mode" "$sha"; then
     if [ "$mode" = local-only ] && [ -n "$meta" ]; then
+      if [ "${FM_DOD_OBSERVE_ONLY:-0}" = 1 ]; then
+        [ "$(fm_dod_local_done_head "$meta")" = "$sha" ] && return 0
+        printf '%s\n' 'local-only result has no matching recorded head (read-only observation)'
+        return 1
+      fi
       if [ -z "$state" ] || [ -z "$id" ] \
         || ! fm_dod_pin_local_done_head "$state" "$id" "$meta" "$sha" "$captured" "${9:-}"; then
         printf '%s\n' "local-only done head could not be recorded or differs from the recorded head; revised work requires a new task/approval record"

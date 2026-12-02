@@ -1056,8 +1056,8 @@ EOF
 # before any read - a cheap builtin, unlike fm_wake_latest_event's O_NOFOLLOW
 # subprocess read, which exists for that function's much narrower payload-driven
 # path resolution rather than this directory-local glob.
-status_open_decisions() {  # <status-file> [<kind>]
-  local f=$1 kind=${2:-} line resolve held verb i n=0 open=''
+status_open_decisions() {  # <status-file> [<kind>] [with-until]
+  local f=$1 kind=${2:-} with_until=${3:-} line resolve held verb i n=0 open='' until
   local _FM_FOLD_ACTION _FM_FOLD_KEY _FM_FOLD_VERB _FM_FOLD_NOTE
   # The open set lives in two parallel arrays indexed in opening order, so each
   # transition costs one in-memory key scan instead of rewriting the text set.
@@ -1084,8 +1084,13 @@ status_open_decisions() {  # <status-file> [<kind>]
           break
         done
         if [ "$_FM_FOLD_ACTION" = open ]; then
+          until=
+          if [ "$with_until" = with-until ]; then
+            _fm_status_until_date "$line" until || case $? in 1) until=- ;; *) until='?' ;; esac
+            until=$until$'\t'
+          fi
           __fm_sod_keys[n]=$_FM_FOLD_KEY
-          __fm_sod_recs[n]="$_FM_FOLD_KEY"$'\t'"$_FM_FOLD_VERB"$'\t'"$_FM_FOLD_NOTE"
+          __fm_sod_recs[n]="$_FM_FOLD_KEY"$'\t'"$_FM_FOLD_VERB"$'\t'"$until$_FM_FOLD_NOTE"
           n=$((n + 1))
         fi
         ;;

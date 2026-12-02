@@ -19,19 +19,16 @@ fm_root_is_secondmate_home() {
   return 0
 }
 
-# Return 0 when $1 is a genuine primary root, regardless of whether its state
-# dir exists yet. A valid secondmate marker force-includes a linked secondmate
-# home. Otherwise only a plain checkout is primary, never a linked task
-# worktree.
+# 0: genuine primary, 1: verified linked task worktree, 2: cannot verify.
+# A valid secondmate marker force-includes a linked secondmate home.
 fm_primary_root_matches() {
   local root=$1 git_dir git_common_dir
   if ! fm_root_is_secondmate_home "$root"; then
-    git_dir=$(git -C "$root" rev-parse --git-dir 2>/dev/null) || return 1
-    git_common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null) || return 1
+    git_dir=$(git -C "$root" rev-parse --git-dir 2>/dev/null) || return 2
+    git_common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null) || return 2
     [ "$git_dir" = "$git_common_dir" ] || return 1
   fi
-  [ -f "$root/AGENTS.md" ] || return 1
-  [ -d "$root/bin" ] || return 1
+  [ -f "$root/AGENTS.md" ] && [ -d "$root/bin" ] || return 2
 }
 
 # Return 0 when $1 is a genuine primary root whose effective state dir $2
