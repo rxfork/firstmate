@@ -14,6 +14,7 @@ const physical = (path: string): string => realpathSync(path);
 
 type PrimaryOptions = {
   root: string; state: string; home: string; agentDir: string; pid: number;
+  vesselSessionDir?: string;
   env: NodeJS.ProcessEnv; read?: (path: string) => string;
   parentPid?: (pid: number) => number;
   platform?: NodeJS.Platform;
@@ -23,12 +24,14 @@ export function primarySessionContext(ctx: ExtensionContext, options: PrimaryOpt
   try {
     if ((options.platform ?? process.platform) !== "linux" ||
         options.env.FM_TASK_ID || options.env.FM_TASK_INBOX || options.env.FM_SUPERVISION_ACTOR ||
-        physical(options.home) !== physical(options.root) || physical(ctx.cwd) !== physical(options.root) ||
+        (!options.vesselSessionDir && physical(options.home) !== physical(options.root)) ||
+        physical(ctx.cwd) !== physical(options.root) ||
         physical(ctx.sessionManager.getCwd()) !== physical(options.root)) return false;
     const encoded = `--${resolve(options.root).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
     // The branch deliberately uses state/branch-session instead. A custom SDK
     // session does not gain root ownership just by sharing the process/lock.
-    if (resolve(ctx.sessionManager.getSessionDir()) !== resolve(options.agentDir, "sessions", encoded)) return false;
+    const expected = options.vesselSessionDir ?? resolve(options.agentDir, "sessions", encoded);
+    if (resolve(ctx.sessionManager.getSessionDir()) !== resolve(expected)) return false;
     return true;
   } catch { return false; }
 }

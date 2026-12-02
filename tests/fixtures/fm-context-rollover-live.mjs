@@ -12,13 +12,17 @@ const source = fileURLToPath(new URL("../../.pi/extensions/", import.meta.url));
 const lab = mkdtempSync(join(tmpdir(), "fm-context-rollover-"));
 const pause = () => new Promise((done) => setTimeout(done, 35));
 try {
-  for (const mode of ["safe", "blocked", "below", "worker", "secondmate", "threshold"]) {
+  for (const mode of ["safe", "blocked", "below", "worker", "secondmate", "threshold", "vessel", "vessel-foreign-dir"]) {
     const repo = join(lab, mode, "repo");
+    const anchor = join(lab, mode, "anchor");
+    const vessel = mode.startsWith("vessel");
+    const home = vessel ? join(anchor, ".firstmate/flagship") : repo;
+    const rollsOver = mode === "safe" || mode === "vessel";
     const agent = join(lab, mode, "agent");
     const extensions = join(repo, ".pi/extensions");
     const trace = join(lab, mode, "trace");
     mkdirSync(join(extensions, "lib"), { recursive: true });
-    mkdirSync(join(repo, "state"));
+    mkdirSync(join(home, "state"), { recursive: true });
     mkdirSync(agent);
     if (mode === "secondmate") writeFileSync(join(repo, ".fm-secondmate-home"), "test\n");
     if (mode === "threshold") {
@@ -33,6 +37,7 @@ import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@e
 import installRollover from "./.pi/extensions/fm-primary-context-rollover.ts";
 export default function(pi) {
   const mode = process.env.PROBE_MODE;
+  const rollsOver = mode === "safe" || mode === "vessel";
   const log = (s) => appendFileSync(process.env.PROBE_TRACE, s + "\\n");
   // Override only the measured ratio, so Pi still exercises its real settle,
   // tool, command, and session-switch lifecycle without a huge transcript.
@@ -51,8 +56,8 @@ export default function(pi) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 128 }],
     tokenSize: { min: 1, max: 1 } });
   faux.setResponses([fauxAssistantMessage([fauxText("Original request finished")]),
-    ...(mode === "safe" ? [fauxAssistantMessage([fauxToolCall("fm_stow_reset_safe", { resetSafe: true })], { stopReason: "toolUse" })] : []),
-    fauxAssistantMessage([fauxText(mode === "safe" ? "Stow finished and safe" : "Stow unresolved")])]);
+    ...(rollsOver ? [fauxAssistantMessage([fauxToolCall("fm_stow_reset_safe", { resetSafe: true })], { stopReason: "toolUse" })] : []),
+    fauxAssistantMessage([fauxText(rollsOver ? "Stow finished and safe" : "Stow unresolved")])]);
   pi.registerProvider("rollover-test", { baseUrl: "http://127.0.0.1/unused", apiKey: "synthetic",
     api: faux.api, models: faux.models, streamSimple: (...args) => { log("request"); return faux.streamSimple(...args); } });
   pi.on("session_start", (event) => {
@@ -64,10 +69,14 @@ export default function(pi) {
 }
 `);
     const child = spawn(process.env.PROBE_PI || "pi", ["--mode", "rpc", "--offline", "--no-mcp", "--no-context-files", "--no-skills",
-      "--no-prompt-templates", "--no-extensions", "-e", resolve(repo, "probe.ts"), "--model", "rollover-test/probe", "--thinking", "off"], {
+      "--no-prompt-templates", "--no-extensions", "-e", resolve(repo, "probe.ts"), "--model", "rollover-test/probe", "--thinking", "off",
+      ...(mode === "vessel-foreign-dir" ? ["--session-dir", join(home, "state/branch-session")] : [])], {
       cwd: repo, stdio: ["pipe", "pipe", "pipe"],
       env: { PATH: process.env.PATH, HOME: repo, TERM: "dumb", PI_OFFLINE: "1", DISABLE_AUTOUPDATER: "1",
-        PI_CODING_AGENT_DIR: agent, FM_HOME: repo, PROBE_MODE: mode, PROBE_TRACE: trace, ...(mode === "worker" ? { FM_TASK_ID: "fixture" } : {}) },
+        PI_CODING_AGENT_DIR: agent, FM_HOME: home, PROBE_MODE: mode, PROBE_TRACE: trace,
+        ...(mode === "worker" ? { FM_TASK_ID: "fixture" } : {}),
+        ...(vessel ? { FM_ANCHOR: anchor, FM_VESSEL: "flagship", FM_STATE_OVERRIDE: join(home, "state"),
+          PI_CODING_AGENT_SESSION_DIR: join(home, "pi/sessions") } : {}) },
     });
     const lines = createInterface({ input: child.stdout });
     const exited = once(child, "exit");
@@ -90,7 +99,7 @@ export default function(pi) {
     try {
       const initial = await rpc("get_state");
       await rpc("prompt", { message: "Synthetic request" });
-      if (mode === "safe") await waitFor(() => readTrace().includes("new"));
+      if (rollsOver) await waitFor(() => readTrace().includes("new"));
       else await waitFor(() => events.filter((event) => event.type === "agent_settled").length >= (mode === "blocked" ? 2 : 1));
       if (mode === "threshold") {
         await rpc("prompt", { message: "Request after Pi's native compaction threshold" });
@@ -106,8 +115,10 @@ export default function(pi) {
         below: ["startup", "request"],
         worker: ["startup", "request"],
         secondmate: ["startup", "request"],
+        vessel: ["startup", "request", "request", "request", "new"],
+        "vessel-foreign-dir": ["startup", "request"],
       }[mode]);
-      if (mode === "safe") assert.notEqual(final.sessionId, initial.sessionId);
+      if (rollsOver) assert.notEqual(final.sessionId, initial.sessionId);
       else assert.equal(final.sessionId, initial.sessionId);
       console.log(`Pi RPC: ${mode} passed`);
     } finally {

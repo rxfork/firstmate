@@ -1,7 +1,7 @@
 // Only the main Firstmate conversation rolls over; workers keep their sessions.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -89,13 +89,28 @@ export function registerRollover(pi: ExtensionAPI, primary: (ctx: ExtensionConte
 }
 
 export default function (pi: ExtensionAPI): void {
-  const home = process.env.FM_HOME || process.env.FM_ROOT_OVERRIDE || root;
+  const env = process.env;
+  const home = env.FM_HOME || env.FM_ROOT_OVERRIDE || root;
+  if (process.platform !== "linux" || env.FM_TASK_ID || env.FM_TASK_INBOX || env.FM_SUPERVISION_ACTOR ||
+      existsSync(join(home, ".fm-secondmate-home"))) return;
+
+  // A vessel runs Pi from the install directory but puts both operational state
+  // and Pi sessions under the home selected by fm-anchor.sh.
+  let vesselSessionDir: string | undefined;
+  if (resolve(home) !== root) {
+    const anchor = env.FM_ANCHOR;
+    const name = env.FM_VESSEL || "flagship";
+    const sessionDir = env.PI_CODING_AGENT_SESSION_DIR;
+    if (!anchor || !isAbsolute(anchor) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) ||
+        resolve(home) !== resolve(anchor, ".firstmate", name) || !sessionDir || !isAbsolute(sessionDir)) return;
+    const localDir = relative(home, sessionDir);
+    if (localDir === ".." || localDir.startsWith(`..${sep}`) || isAbsolute(localDir)) return;
+    vesselSessionDir = sessionDir;
+  }
   const options = {
-    root, home, state: process.env.FM_STATE_OVERRIDE || join(home, "state"),
-    agentDir: process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"),
-    pid: process.pid, env: process.env,
+    root, home, state: env.FM_STATE_OVERRIDE || join(home, "state"), vesselSessionDir,
+    agentDir: env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"),
+    pid: process.pid, env,
   };
-  if (process.platform !== "linux" || process.env.FM_TASK_ID || process.env.FM_TASK_INBOX || process.env.FM_SUPERVISION_ACTOR ||
-      resolve(home) !== root || existsSync(join(home, ".fm-secondmate-home"))) return;
   registerRollover(pi, (ctx) => primarySessionContext(ctx, options), (ctx) => primaryOwnsContext(ctx, options));
 }

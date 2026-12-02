@@ -3767,7 +3767,8 @@ On 2.0.22 the brief is submitted on its own, yet the composer still reads pendin
 
 Verified on 2026-12-01 with Linux Pi 1.7.0 using a synthetic provider in the real RPC session lifecycle.
 The fixture supplies context usage at or just below 60% and separately triggers Pi's own automatic compaction check.
-It checks that a successful stow opens a new session and an unresolved stow, a below-threshold request, a worker, and a secondmate do not.
+It checks that a successful stow opens a new session in both the install home and a vessel with independent session storage.
+An unresolved stow, a below-threshold request, a worker, a secondmate, and a vessel session using a foreign directory do not roll over.
 The operator contract is in [configuration](../configuration.md#pi-primary-context-rollover).
 
 ```text
@@ -3778,6 +3779,8 @@ Pi RPC: below passed
 Pi RPC: worker passed
 Pi RPC: secondmate passed
 Pi RPC: threshold passed
+Pi RPC: vessel passed
+Pi RPC: vessel-foreign-dir passed
 ok - Pi 1.7.0 primary context rollover
 ```
 
