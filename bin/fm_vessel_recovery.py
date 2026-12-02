@@ -1,5 +1,6 @@
 """Host-local allstop receipts and tmux endpoint recovery for anchored vessels."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -22,6 +23,25 @@ NOTE = (
     "branch and PR state before acting. Preserve existing validation ownership and pending "
     "decisions; do not re-run validation or merge based on this recovery."
 )
+
+
+def plain_reason(stderr):
+    """One readable sentence from a failed lifecycle command's error output."""
+    errors = [
+        line[len("error: ") :].strip()
+        for line in (stderr or "").splitlines()
+        if line.startswith("error: ")
+    ]
+    if not errors:
+        return "the restart failed with no error message"
+    first = errors[0]
+    if "not dispatchable in state done" in first:
+        return "its backlog item is already done"
+    if "not dispatchable in state" in first:
+        return "its backlog item is on hold or blocked"
+    if "has no backlog item" in first:
+        return "it has no backlog item"
+    return first.split(";")[0]
 
 
 def digest(value):
@@ -111,13 +131,16 @@ class Recovery:
         finally:
             Path(name).unlink(missing_ok=True)
 
-    def run(self, *args, check=True):
+    def run(self, *args, check=True, quiet=False):
         return subprocess.run(
             args,
             env=self.env,
-            pass_fds=(self.lock_fd,) if Path(args[0]).name == "fm-control.sh" else (),
+            pass_fds=(self.lock_fd,)
+            if Path(args[0]).name in ("fm-control.sh", "fm-teardown.sh")
+            else (),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if quiet else None,
             text=True,
             check=check,
         )
@@ -632,6 +655,7 @@ fm_busy_source_trusted "$4" "$source"
                 )
             return
         if self.receipt["phase"] == "complete":
+            self.report_deferred()
             return
         if self.receipt.get("cold_stop"):
             raise ValueError(
@@ -770,9 +794,8 @@ fm_busy_source_trusted "$4" "$source"
                 self.save()
             tx = self.relaunch_tx(entry)
             self.env["FM_VESSEL_RELAUNCH_TX"] = tx
-            result = self.run(
-                SCRIPTS / "fm-control.sh", task, "relaunch", "--note", NOTE, check=False
-            )
+            print(f"{task}: restarting its worker...", file=sys.stderr)
+            result = self.relaunch(task)
             if result.returncode:
                 self.check_recovery_pane(
                     task, entry, self.panes(server).get(endpoint, []), replacement
@@ -781,22 +804,126 @@ fm_busy_source_trusted "$4" "$source"
                     self.check_task(task, entry, self.metadata(task))
                     or self.agent_state(endpoint) != "dead"
                 ):
+                    sys.stderr.write(result.stderr or "")
                     raise ValueError(
                         f"{task}: relaunch did not complete; retry aheadfull to reconcile the original endpoint and transaction"
                     )
-                self.defer_relaunch(task, entry)
+                self.defer_relaunch(task, entry, plain_reason(result.stderr))
                 continue
             self.wait_for_turn(task, tx)
         self.receipt["phase"] = "complete"
         self.save()
+        self.report_deferred()
 
-    def defer_relaunch(self, task, entry):
-        message = (
-            f"{task}: relaunch deferred; the worker is stopped and its work is preserved. "
-            "Review its relaunch record and backlog before deciding whether to retry."
+    def relaunch(self, task):
+        return self.run(
+            SCRIPTS / "fm-control.sh",
+            task,
+            "relaunch",
+            "--note",
+            NOTE,
+            check=False,
+            quiet=True,
         )
-        print(message, file=sys.stderr)
-        if self.run(
+
+    def stopped_workers(self):
+        stopped = []
+        for task, entry in self.receipt["tasks"].items():
+            if not entry.get("deferred") or not (self.state / f"{task}.meta").is_file():
+                continue  # discarded since
+            try:
+                if self.agent_state(entry["identity"]["endpoint"]) != "dead":
+                    continue  # restarted since
+            except (subprocess.CalledProcessError, OSError):
+                pass
+            stopped.append(task)
+        return stopped
+
+    def report_deferred(self):
+        """Settle every worker recovery could not restart: ask the captain what to
+        do with each one, or, with no terminal to ask on, say plainly what
+        happens next and hand it to the primary."""
+        stopped = self.stopped_workers()
+        if not stopped:
+            return
+        with contextlib.ExitStack() as stack:
+            try:
+                tty = stack.enter_context(open("/dev/tty", "r+"))
+            except OSError:
+                tty = None
+            self.settle_stopped(stopped, tty)
+
+    def settle_stopped(self, stopped, tty):
+        print(
+            f"\n{len(stopped)} worker(s) could not be restarted. Their work is saved.",
+            file=sys.stderr,
+        )
+        for task in stopped:
+            entry = self.receipt["tasks"][task]
+            reason = entry.get("reason") or "the restart failed"
+            print(f"\n  {task}: {reason}", file=sys.stderr)
+            print(f"  work saved in: {entry['identity']['worktree']}", file=sys.stderr)
+            while tty:
+                tty.write(
+                    "  [r] try restarting it again\n"
+                    "  [d] discard it (stop tracking the task, delete its worktree)\n"
+                    "  [l] leave it stopped (firstmate will handle it, and you'll be asked again next launch)\n"
+                    "  choice [r/d/l]: "
+                )
+                tty.flush()
+                choice = tty.readline().strip().lower()
+                if choice in ("", "l"):
+                    print(
+                        "  left stopped; firstmate has been told and you'll be asked again next launch.",
+                        file=sys.stderr,
+                    )
+                    break
+                if choice == "r":
+                    entry["retry_tx"] = uuid.uuid4().hex
+                    self.save()
+                    self.env["FM_VESSEL_RELAUNCH_TX"] = entry["retry_tx"]
+                    result = self.relaunch(task)
+                    if result.returncode == 0:
+                        print(f"  {task}: restarted.", file=sys.stderr)
+                        entry.pop("deferred", None)
+                        self.save()
+                        break
+                    entry["reason"] = plain_reason(result.stderr)
+                    self.save()
+                    print(f"  {task}: still failed: {entry['reason']}", file=sys.stderr)
+                    continue
+                if choice == "d":
+                    result = self.run(
+                        SCRIPTS / "fm-teardown.sh",
+                        task,
+                        "--force",
+                        check=False,
+                        quiet=True,
+                    )
+                    if result.returncode == 0:
+                        print(f"  {task}: discarded and cleaned up.", file=sys.stderr)
+                        entry.pop("deferred", None)
+                        self.save()
+                        break
+                    print(
+                        f"  {task}: cleanup failed: {plain_reason(result.stderr)}",
+                        file=sys.stderr,
+                    )
+                    continue
+            else:
+                print(
+                    "  left stopped; firstmate has been told and you'll be asked again next launch.",
+                    file=sys.stderr,
+                )
+            if entry.get("deferred"):
+                self.notify_primary(task, reason)
+
+    def notify_primary(self, task, reason):
+        message = (
+            f"{task} could not be restarted after the vessel stop ({reason}); its work is saved. "
+            f"Restart it (bin/fm-control.sh {task} relaunch) or, if the captain agrees, discard it."
+        )
+        self.run(
             "bash",
             "-c",
             """set -eu
@@ -810,12 +937,12 @@ fm_wake_queued_carries_locked check "$2" "$3" || fm_wake_append_locked check "$2
             f"vessel-relaunch:{self.receipt['token']}:{task}",
             f"check: vessel recovery: {message}",
             check=False,
-        ).returncode:
-            print(
-                f"{task}: could not queue a notification for the primary",
-                file=sys.stderr,
-            )
-        entry.update(outcome="stopped", deferred=True)
+            quiet=True,
+        )
+
+    def defer_relaunch(self, task, entry, reason):
+        print(f"{task}: could not restart ({reason})", file=sys.stderr)
+        entry.update(outcome="stopped", deferred=True, reason=reason)
         self.save()
 
     def wait_for_turn(self, task, tx):

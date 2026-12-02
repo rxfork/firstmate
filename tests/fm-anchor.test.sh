@@ -1824,10 +1824,11 @@ completed_backlog_refusal_does_not_block_launch() (
   output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) \
     || fail "a stopped worker with a completed backlog item blocked launch: $output"
   [ -f "$world/primary" ] && [ "$(< "$world/launches")" = later ] || fail 'recovery did not open the primary and start the later worker'
-  assert_contains "$output" 'dirty: relaunch deferred' 'recovery did not explain the worker was skipped'
+  assert_contains "$output" 'dirty: could not restart (its backlog item is already done)' 'recovery did not explain the worker was skipped'
+  assert_contains "$output" 'left stopped; firstmate has been told' 'recovery did not say what happens to the stopped worker'
   jq -e '.panes["firstmate:fm-dirty"].state == "dead"' "$world/tmux.json" >/dev/null || fail 'deferred worker is not stopped'
   [ "$(< "$TREEHOUSE_ROOT/dirty/file")" = 'unsaved edits' ] || fail 'recovery discarded local work'
-  assert_contains "$(< "$FM_STATE_OVERRIDE/.wake-queue")" 'check: vessel recovery: dirty: relaunch deferred' 'primary was not notified about the deferred worker'
+  assert_contains "$(< "$FM_STATE_OVERRIDE/.wake-queue")" 'check: vessel recovery: dirty could not be restarted' 'primary was not notified about the deferred worker'
   bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" || fail 'repeated resume failed'
   [ "$(wc -l < "$FM_STATE_OVERRIDE/.wake-queue")" -eq 1 ] && [ "$(< "$world/launches")" = later ] \
     || fail 'repeated resume duplicated a notification or a worker'

@@ -1373,6 +1373,8 @@ def main():
                         recovery.receipt and recovery.receipt["phase"] != "complete"
                     )
                     if args.if_pending and not (pending or rebooted):
+                        if recovery.receipt:
+                            recovery.report_deferred()
                         recovery.mark_boot()
                         return
                     if rebooted:

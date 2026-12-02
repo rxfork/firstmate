@@ -5079,6 +5079,11 @@ if fm_backlog_transition_applies "$CONFIG" "$DATA" "$KIND"; then
   BACKLOG_TRANSITION=1
   if fm_backlog_row_probe "$DATA" "$ID"; then
     BACKLOG_ROW_STATE=$FM_BACKLOG_ROW_STATE
+  elif [ "$RELAUNCH" -eq 1 ] && [ "$FM_BACKLOG_ROW_RESULT" = not_found ]; then
+    # A relaunch restores a worker its task record already owns; a missing
+    # backlog row did not stop the original, so it does not stop the restore.
+    echo "notice: task $ID has no backlog item in this home; relaunching its existing worker without a backlog transition" >&2
+    BACKLOG_TRANSITION=0
   elif [ "$FM_BACKLOG_ROW_RESULT" = not_found ]; then
     echo "error: task $ID has no backlog item in this home, so dispatching it would leave a worker no record owns; add it first (bin/fm-tasks-axi.sh add $ID '<title>' --kind $KIND) and re-run" >&2
     exit 1
@@ -5087,7 +5092,15 @@ if fm_backlog_transition_applies "$CONFIG" "$DATA" "$KIND"; then
     exit 1
   fi
   spawn_preflight_actor=$(fm_lease_actor) || exit "$FM_LEASE_REFUSE_EXIT"
-  if [ "$RELAUNCH" -ne 1 ] && [ "$spawn_preflight_actor" = branch ] && fm_lease_away_relocated; then
+  if [ "$BACKLOG_TRANSITION" = 0 ]; then
+    :
+  elif [ "$RELAUNCH" -eq 1 ] && ! fm_backlog_row_dispatchable "$BACKLOG_ROW_STATE" &&
+    case "$BACKLOG_ROW_STATE" in in_flight\ * | queued\ *) true ;; *) false ;; esac; then
+    # Held or blocked rows were already running before the stop; restore the
+    # worker as it was and leave the row untouched.
+    echo "notice: backlog item $ID reads $BACKLOG_ROW_STATE; relaunching its existing worker and leaving the item unchanged" >&2
+    BACKLOG_TRANSITION=0
+  elif [ "$RELAUNCH" -ne 1 ] && [ "$spawn_preflight_actor" = branch ] && fm_lease_away_relocated; then
     if [ "$BACKLOG_ROW_STATE" != "queued no no" ]; then
       echo "error: spawn refused - the supervision branch under the away-posture record may dispatch only queued unblocked work (already queued, or filed by the branch from the captain's away words); task $ID has no dispatchable backlog item in this home" >&2
       exit 1
