@@ -140,7 +140,7 @@ def stop(session, known, log, terminal):
 def main():
     action, value, *args = sys.argv[1:]
     if action == "attest":
-        task, endpoint, worktree, evidence = args
+        task, endpoint, worktree, evidence, *terminal = args
         audit(
             value,
             "operator-attested-stopped",
@@ -148,6 +148,7 @@ def main():
             endpoint,
             worktree,
             evidence=evidence,
+            terminal=terminal[0] if terminal else None,
         )
         return
     boot, namespace = scope()
@@ -160,8 +161,16 @@ def main():
             raise ValueError("tmux pane process is not a live terminal session leader")
         print(f"{boot}:{namespace}:{pid}:{identity[1]}")
         return
-    match = re.fullmatch(r"([^:]+):([0-9]+):([1-9][0-9]*)(?::([0-9]+))?", value)
-    if not match or match.group(1, 2) != (boot, namespace):
+    match = re.fullmatch(
+        r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):([0-9]+):([1-9][0-9]*)(?::([0-9]+))?",
+        value,
+    )
+    if not match:
+        raise ValueError("invalid recorded terminal identity")
+    if action == "scope":
+        print("current" if match.group(1, 2) == (boot, namespace) else "changed")
+        return
+    if match.group(1, 2) != (boot, namespace):
         raise ValueError("original boot or process namespace cannot be verified")
     session = int(match[3])
     if action == "stop":

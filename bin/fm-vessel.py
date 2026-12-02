@@ -1270,6 +1270,7 @@ def main():
             "_peer",
             "_projects",
             "_route",
+            "_worker-stopped",
             "list",
         ),
     )
@@ -1278,6 +1279,9 @@ def main():
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--if-pending", action="store_true")
     parser.add_argument("--agent")
+    parser.add_argument(
+        "--task-record", help="internal: exact metadata path for _worker-stopped"
+    )
     direction = parser.add_mutually_exclusive_group()
     direction.add_argument("--from", dest="source")
     direction.add_argument("--to", dest="target")
@@ -1321,6 +1325,24 @@ def main():
                     names.append(path.stem)
         if names:
             print("\n".join(names))
+        return
+    if args.operation == "_worker-stopped":
+        # Read-only proof; lifecycle callers already hold the vessel/task locks.
+        # Reuse the receipt owner, never interpret its JSON independently in shell.
+        record = read_record(anchor)
+        if not record["anchored"] or record["harbor"] != here():
+            fail("stop evidence is not from a locally anchored vessel")
+        meta = Path(args.task_record or "")
+        expected = Path(record["options"]["FM_STATE_OVERRIDE"]) / meta.name
+        if (
+            meta.suffix != ".meta"
+            or meta.is_symlink()
+            or meta.resolve() != expected.resolve()
+        ):
+            fail("stop evidence requested for another vessel task record")
+        recovery = Recovery(anchor, record, -1)
+        if not recovery.worker_stopped(meta.stem):
+            fail("no verified stop for this worker generation")
         return
     if args.operation == "scuttle":
         print(
@@ -1369,8 +1391,12 @@ def main():
                 recovery = Recovery(anchor, record, lock_fd)
                 if args.operation == "aheadfull":
                     rebooted = recovery.after_reboot()
-                    pending = (
-                        recovery.receipt and recovery.receipt["phase"] != "complete"
+                    pending = recovery.receipt and (
+                        recovery.receipt["phase"] != "complete"
+                        or any(
+                            entry.get("attention")
+                            for entry in recovery.receipt["tasks"].values()
+                        )
                     )
                     if args.if_pending and not (pending or rebooted):
                         if recovery.receipt:
@@ -1388,6 +1414,14 @@ def main():
                             fail("tmux started during reboot recovery; retry aheadfull")
                         recovery.stop_workers()
                         recovery.finish_stop()
+                        # A bare PID from the previous boot must not survive the new boot checkpoint.
+                        for name in (".lock", ".lock-session"):
+                            path = recovery.state / name
+                            if path.is_symlink() or (
+                                path.exists() and not path.is_file()
+                            ):
+                                fail(f"invalid stale primary identity: {path}")
+                            path.unlink(missing_ok=True)
                         # Checkpoint the boot before launching a replacement that a retry may adopt.
                         recovery.mark_boot()
                     else:

@@ -201,24 +201,34 @@ bash bin/fm-anchor.sh aheadfull --anchor /absolute/anchor
 
 Local allstop checkpoints the vessel's tmux server and pane identities and the worker's isolated directory and instruction reference in a private receipt under the vessel state directory.
 It records confirmed worker stops before removing a live server.
+Ordinary control and relaunch consume that same evidence, including for workers deliberately left waiting; a completed recovery does not invalidate a verified stop.
+Proof is bound to the vessel, task identity, worktree directory, terminal and generation, and cannot authorize action on a replacement incarnation or reused task ID.
 If the private server is already gone (for example after a crash or reboot), local `allstop` checks any recorded same-boot server and terminal identities and verifies the vessel has stopped before recording its missing workers as stopped or parked.
 Both a missing socket and a stale socket file are supported; socket absence alone is not a stop receipt.
 `aheadfull` leaves a positively identified live original worker alone and recreates proven-stopped endpoints in their recorded tmux sessions.
 Each worker uses the existing relaunch transaction in its recorded worktree.
-Completed and validation-waiting tasks are not relaunched, and a validation daemon that was running is restarted and checked without submitting another validation.
+Completed and currently validation-waiting tasks are not relaunched, and a validation daemon that was running is restarted and checked without submitting another validation.
+Waiting ownership is rechecked during recovery; an old pause declaration alone does not strand a stopped worker.
 Scout promotion and review parking cannot change task records while vessel recovery owns them.
 The personal launcher's `aheadfull` runs recovery without opening Pi.
 When a relaunch fails without publishing a new worker and its original or recovery-owned pane is verified stopped, recovery leaves that worker stopped, preserves its local work, notifies the primary, and continues with the remaining workers.
-`firstmate launch` opens Pi after recovery finishes, including when a verified stopped worker was deferred.
+`firstmate launch` opens Pi after recovery finishes, including when a verified stopped worker was deferred or one worker needs reconciliation.
+Task-local uncertainty preserves that worker untouched, records an actionable notification for the primary and lets unrelated workers recover; it never authorizes a duplicate.
 Review a deferred worker's relaunch record and backlog before retrying that worker individually.
-An unverified endpoint or ambiguous relaunch still blocks automatic recovery.
+Interactive retries use the same publication and acknowledgement checks as automatic recovery, and a stale deferred record cannot restart or discard a newer incarnation.
+Invalid vessel ownership, receipt integrity or shared socket identity still blocks automatic recovery before task mutation.
 Project-specific services outside the vessel's managed lifecycle are not automatically restarted.
-A replacement is confirmed only after an incarnation-bound native turn signal; missing acknowledgement alone never triggers a second launch.
+For runtimes with semantic event writers, recovery confirms processing from durable, incarnation-bound native turn-start evidence; a session-end event alone is not acknowledgement.
+Runtimes without such writers report only a confirmed replacement process, not an invented native acknowledgement.
+Missing acknowledgement alone never triggers a second launch, and an uncertain worker cannot indefinitely prevent the primary from opening.
 If a replacement exits, retry `aheadfull` on the same harbor: it can relaunch into the same verified, stopped pane or leave the worker stopped if it is now done or awaiting validation.
 Use `allstop` to stop a partially resumed vessel again; it rechecks present workers and preserves verified stops for workers that had not restarted.
+A disappearing pane is reconciled through the shared terminal-absence proof; a failed ordinary exit remains eligible for the existing identity-bound, operator-approved stop procedure.
+An incomplete shutdown does not authorize replacement over surviving writer processes.
 
 On Linux, `firstmate launch` detects a changed boot ID and runs recovery before opening Pi, even without a prior `allstop`.
 This does not launch anything at system boot or stop a reachable tmux server.
+Verified reboot recovery retires the previous boot's primary PID before checkpointing the new boot, so a reused unrelated PID cannot block a later stop.
 A missing or stale socket on the same boot does not trigger automatic recovery.
 If an old vessel has neither a saved boot ID nor a boot-scoped worker or server record, run `allstop` once before `aheadfull`.
 If a checkpointed server is still live but unreachable, reconnect its original socket. If a server is live but a recorded worker's endpoint is missing or ambiguous, reconcile it before retrying.

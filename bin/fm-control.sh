@@ -11,8 +11,10 @@
 #                                          --confirm-stopped <task-id> --stop-evidence <text>]
 # Emergency recovery is for local vessel tmux ships/scouts. --emergency-stop
 # authorizes scoped TERM/KILL if normal exit cannot stop the verified worker.
-# --confirm-stopped is an operator attestation for legacy records only: attest
-# that the exact old worker and its jobs exited, and state how you verified it.
+# --confirm-stopped is an operator attestation when terminal identity is absent
+# or belongs to an inaccessible prior boot/PID namespace. Attest that the exact
+# old worker and its jobs exited, and state how you verified it. A locally
+# inspectable terminal must use normal or emergency recovery instead.
 # Both paths write state/<task-id>.control-recovery.jsonl before any escalation.
 #
 # Why this exists, and how it differs from fm-send.sh. bin/fm-send.sh is the
@@ -1259,13 +1261,13 @@ stop_for_relaunch() {
   fi
   original=$(fm_meta_get "$META" tmux_worker_terminal)
   if [ -n "$CONFIRM_STOPPED" ]; then
-    [ -z "$original" ] || die "task $ID has a terminal record; use normal relaunch or --emergency-stop, not operator attestation"
-    raw=$(agent_state)
+    fm_control_tmux_attestation_allowed "$META" || die "task $ID has a terminal record in the current process scope; use normal relaunch or --emergency-stop, not operator attestation"
+    raw=$(fm_backend_agent_state "$BACKEND" "$T")
     case "$raw" in
       missing|dead) ;;
       *) die "task $ID's endpoint reads '$raw'; operator attestation cannot override it" ;;
     esac
-    python3 "$SCRIPT_DIR/fm-tmux-worker.py" attest "$audit" "$ID" "$T" "$WT" "$STOP_EVIDENCE" \
+    python3 "$SCRIPT_DIR/fm-tmux-worker.py" attest "$audit" "$ID" "$T" "$WT" "$STOP_EVIDENCE" "$original" \
       || die "could not audit the operator's stop attestation; no replacement was launched"
     printf 'operator-attested'
     return

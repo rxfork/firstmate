@@ -135,9 +135,11 @@ class Recovery:
         return subprocess.run(
             args,
             env=self.env,
-            pass_fds=(self.lock_fd,)
-            if Path(args[0]).name in ("fm-control.sh", "fm-teardown.sh")
-            else (),
+            pass_fds=(
+                (self.lock_fd,)
+                if Path(args[0]).name in ("fm-control.sh", "fm-teardown.sh")
+                else ()
+            ),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if quiet else None,
@@ -279,17 +281,14 @@ class Recovery:
         }
 
     def crew_waiting(self, task):
-        if any(
-            (self.state / f"{task}.{suffix}").is_file()
-            for suffix in ("review-park", "backlog-close")
-        ):
+        if (self.state / f"{task}.backlog-close").is_file():
             return True
         verdict = self.run(SCRIPTS / "fm-crew-state.sh", task).stdout
         return verdict.startswith(
             (
                 "state: done ·",
                 "state: parked ·",
-                "state: paused ·",
+                "state: paused · source: review-park",
                 "state: working · source: run-step",
             )
         )
@@ -428,7 +427,11 @@ class Recovery:
                     tasks[task].pop("retry_tx", None)
                     tasks[task].pop("deferred", None)
                     continue
-                if not cold:
+                if (
+                    not cold
+                    and self.worker_terminal(meta)
+                    and not self.terminal_gone(meta)
+                ):
                     raise ValueError(
                         f"{task}: original endpoint {endpoint} not found on {self.socket}; no verified stop receipt. Reconnect its original server and retry allstop; do not recreate a lookalike window"
                     )
@@ -448,6 +451,7 @@ class Recovery:
                 "identity": task_identity,
                 "pane": workers[0][:3] if workers else None,
                 "generation": meta.get("spawn_gen"),
+                "terminal": meta.get("tmux_worker_terminal"),
                 "validation_wait": bool(
                     (stopping and prior["validation_wait"]) or self.crew_waiting(task)
                 ),
@@ -492,27 +496,30 @@ class Recovery:
         server = self.server()
         replacement = server is not None and server != self.receipt["server"]
         if replacement and (
-            self.receipt["phase"] != "resuming"
+            self.receipt["phase"] not in ("resuming", "complete")
             or self.tmux("show-options", "-gqv", "@fm-vessel-resume")
             != self.receipt["token"]
         ):
             raise ValueError(
                 f"tmux socket path reused by a different server: {self.socket}"
             )
+        if server is None:
+            old = self.receipt.get("replacement_server")
+            if old and old[0] == self.boot and identity(old[1][0]) == old[1]:
+                raise ValueError(
+                    f"recovery tmux server is unreachable but still running: {self.socket}"
+                )
         self.check_original_server(None if replacement else server)
         return server, replacement
 
     def check_recovery_pane(self, task, entry, current, replacement):
         if len(current) == 1 and current[0][2]:
-            if replacement:
-                owned = (
-                    self.tmux(
-                        "show-options", "-wqv", "-t", current[0][0], "@fm-vessel-resume"
-                    )
-                    == self.receipt["token"]
+            owned = (not replacement and current[0][:3] == entry["pane"]) or (
+                self.tmux(
+                    "show-options", "-wqv", "-t", current[0][0], "@fm-vessel-resume"
                 )
-            else:
-                owned = current[0][:3] == entry["pane"]
+                == self.receipt["token"]
+            )
             if owned and Path(current[0][3]).resolve().is_relative_to(
                 entry["identity"]["worktree"]
             ):
@@ -521,51 +528,81 @@ class Recovery:
             f"{task}: endpoint {entry['identity']['endpoint']} is not the checkpointed or recovery-owned pane in its recorded worktree"
         )
 
-    def stop_workers(self):
+    def terminal_gone(self, meta):
+        terminal = self.worker_terminal(meta)
+        return (
+            bool(terminal)
+            and self.run(
+                sys.executable,
+                SCRIPTS / "fm-tmux-worker.py",
+                "gone",
+                terminal[0],
+                check=False,
+                quiet=True,
+            ).returncode
+            == 0
+        )
+
+    def stop_workers(self, errors=None):
         server = self.server()
         self.check_original_server(server)
         panes = self.panes(server)
+        failures = []
         for task, entry in self.receipt["tasks"].items():
-            if entry["outcome"] != "pending":
-                continue
-            meta = self.metadata(task)
-            self.check_task(task, entry, meta)
-            if entry["pane"] is None:
-                terminal = self.worker_terminal(meta)
-                if (
-                    terminal
-                    and terminal[1] == self.boot
-                    and self.run(
-                        sys.executable,
-                        SCRIPTS / "fm-tmux-worker.py",
-                        "gone",
-                        terminal[0],
-                        check=False,
-                    ).returncode
-                ):
-                    raise ValueError(
-                        f"{task}: cannot verify the recorded worker terminal is gone"
-                    )
-                # No pane to stop. Only finish_stop can credit the vessel-wide stop.
-                continue
-            current = panes.get(entry["identity"]["endpoint"], [])
-            if len(current) != 1 or current[0][:3] != entry["pane"]:
-                raise ValueError(
-                    f"{task}: original pane is unavailable or changed before its stop could be verified"
-                )
-            result = self.run(SCRIPTS / "fm-control.sh", task, "exit", check=False)
-            if result.returncode or not result.stdout.startswith(
-                (
-                    f"stopped {task} ",
-                    f"already-stopped {task} ",
-                )
+            try:
+                self.stop_worker(task, entry, panes)
+            except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                failures.append(str(error))
+        if errors is not None:
+            errors.extend(failures)
+        elif failures:
+            raise ValueError("; ".join(failures))
+        return server is not None
+
+    def stop_worker(self, task, entry, panes):
+        if entry["outcome"] != "pending":
+            return
+        meta = self.metadata(task)
+        self.check_task(task, entry, meta)
+        if entry["pane"] is None:
+            terminal = self.worker_terminal(meta)
+            if (
+                terminal
+                and terminal[1] == self.boot
+                and self.run(
+                    sys.executable,
+                    SCRIPTS / "fm-tmux-worker.py",
+                    "gone",
+                    terminal[0],
+                    check=False,
+                ).returncode
             ):
                 raise ValueError(
-                    f"{task}: fm-control exit did not verify a stopped worker"
+                    f"{task}: cannot verify the recorded worker terminal is gone"
                 )
-            entry["outcome"] = "parked" if entry["validation_wait"] else "stopped"
+            # No pane to stop. Only finish_stop can credit the vessel-wide stop.
+            return
+        current = panes.get(entry["identity"]["endpoint"], [])
+        if not current and not self.worker_terminal(meta):
+            # As with cold legacy shutdown, only the vessel-wide stop may credit this absence.
+            entry["pane"] = None
             self.save()
-        return server is not None
+            return
+        if current and (len(current) != 1 or current[0][:3] != entry["pane"]):
+            raise ValueError(
+                f"{task}: original pane is unavailable or changed before its stop could be verified"
+            )
+        result = self.run(SCRIPTS / "fm-control.sh", task, "exit", check=False)
+        if result.returncode or not result.stdout.startswith(
+            (
+                f"stopped {task} ",
+                f"already-stopped {task} ",
+                f"endpoint-gone {task} ",
+            )
+        ):
+            raise ValueError(f"{task}: fm-control exit did not verify a stopped worker")
+        entry["outcome"] = "parked" if entry["validation_wait"] else "stopped"
+        self.save()
 
     def before_server_stop(self):
         server = self.server()
@@ -608,6 +645,31 @@ class Recovery:
             raise ValueError(f"{task}: unexpected worker generation since allstop")
         return published
 
+    def worker_stopped(self, task):
+        """Generation-bound stop evidence, shared by normal control and vessel recovery.
+
+        This proves only the old worker stopped; callers must still inspect the
+        current endpoint and must never override a live or unreadable endpoint.
+        """
+        receipt = self.receipt
+        entry = receipt and receipt["tasks"].get(task)
+        if (
+            not entry
+            or not receipt["shutdown"]
+            or receipt.get("cold_stop")
+            or entry["outcome"] not in ("stopped", "parked")
+        ):
+            return False
+        meta = self.metadata(task)
+        return (
+            not self.check_task(task, entry, meta)
+            and meta.get("spawn_gen") == entry["generation"]
+            and (
+                "terminal" not in entry
+                or meta.get("tmux_worker_terminal") == entry["terminal"]
+            )
+        )
+
     def relaunch_tx(self, entry):
         return entry.get("retry_tx", self.receipt["token"])
 
@@ -630,8 +692,11 @@ class Recovery:
                 "-c",
                 """set -eu
 . "$1/fm-busy-lib.sh"
+fm_busy_turn_started "$2" "$3" "$4" "$5" && exit 0
+# Compatibility for an already-running generation created before the durable marker.
 [ "$(fm_busy_current_gen "$2" "$3")" = "$5" ]
-read -r _ source _ _ <<< "$(fm_busy_record_read "$2" "$3")"
+read -r state source _ _ <<< "$(fm_busy_record_read "$2" "$3")"
+[ "$state" = busy ]
 case "$source" in ''|fm-*) exit 1 ;; esac
 fm_busy_source_trusted "$4" "$source"
 """,
@@ -654,18 +719,26 @@ fm_busy_source_trusted "$4" "$source"
                     f"{legacy.stem}: no allstop receipt; run allstop first to reconcile the vessel's workers"
                 )
             return
-        if self.receipt["phase"] == "complete":
+        completed = self.receipt["phase"] == "complete"
+        retry_tasks = {
+            task
+            for task, entry in self.receipt["tasks"].items()
+            if entry.get("attention")
+        }
+        if completed and not retry_tasks:
             self.report_deferred()
             return
         if self.receipt.get("cold_stop"):
             raise ValueError(
                 "vessel shutdown is incomplete; retry allstop before aheadfull"
             )
-        token = self.receipt["token"]
         server, replacement = self.recovery_server()
-        panes = self.panes(server)
-        self.check_tasks()
-        self.receipt["phase"] = "resuming"
+        if server is None:
+            self.prepare_socket_directory()
+        if not completed:
+            self.check_tasks()
+        if not completed:
+            self.receipt["phase"] = "resuming"
         if replacement:
             self.receipt["replacement_server"] = server
         self.save()
@@ -677,143 +750,180 @@ fm_busy_source_trusted "$4" "$source"
                     raise ValueError("vessel validation daemon did not become healthy")
                 time.sleep(0.25)
         for task, entry in self.receipt["tasks"].items():
-            if entry["validation_wait"] or entry.get("deferred"):
+            if completed and task not in retry_tasks:
                 continue
-            endpoint = entry["identity"]["endpoint"]
-            current = panes.get(endpoint, [])
-            meta = self.metadata(task)
-            published = self.check_task(task, entry, meta)
-            if not current:
-                if (
-                    entry["outcome"] != "stopped"
-                    or published
-                    or (server is not None and not replacement)
-                ):
-                    raise ValueError(
-                        f"{task}: missing endpoint {endpoint} without a verified stop for this launch"
-                    )
-                session, window = endpoint.split(":", 1)
-                if server is None:
-                    self.prepare_socket_directory()
-                    self.tmux(
-                        "new-session",
-                        "-d",
-                        "-s",
-                        session,
-                        "-c",
-                        self.options["FM_HOME"],
-                        ";",
-                        "set-option",
-                        "-g",
-                        "@fm-vessel-resume",
-                        token,
-                    )
-                    server = self.server()
-                    if (
-                        server is None
-                        or self.tmux("show-options", "-gqv", "@fm-vessel-resume")
-                        != token
-                    ):
-                        raise ValueError(
-                            "could not verify the newly created recovery tmux server"
-                        )
-                    replacement = True
-                    self.receipt["replacement_server"] = server
-                    self.save()
-                elif (
-                    session
-                    not in self.tmux(
-                        "list-sessions", "-F", "#{session_name}"
-                    ).splitlines()
-                ):
-                    self.tmux(
-                        "new-session",
-                        "-d",
-                        "-s",
-                        session,
-                        "-c",
-                        self.options["FM_HOME"],
-                    )
-                target = f"={session}:={window}"
-                self.tmux(
-                    "new-window",
-                    "-d",
-                    "-t",
-                    f"={session}:",
-                    "-n",
-                    window,
-                    "-c",
-                    entry["identity"]["worktree"],
-                    ";",
-                    "set-option",
-                    "-w",
-                    "-t",
-                    target,
-                    "@fm-vessel-resume",
-                    token,
-                    ";",
-                    "set-option",
-                    "-w",
-                    "-t",
-                    target,
-                    "automatic-rename",
-                    "off",
-                )
-                current = self.panes(server).get(endpoint, [])
-            self.check_recovery_pane(task, entry, current, replacement)
-            state = self.agent_state(endpoint)
-            if state == "alive" and published:
-                self.wait_for_turn(task, self.relaunch_tx(entry))
-                continue
-            if state == "alive" and entry["outcome"] == "pending":
-                print(f"{task}: left the original live worker intact", file=sys.stderr)
-                continue
-            if state != "dead":
-                raise ValueError(
-                    f"{task}: endpoint {endpoint} reads {state}; refusing to repeat an uncertain launch or stop"
-                )
-            if (published or "retry_tx" in entry) and self.crew_waiting(task):
-                entry.update(
-                    generation=meta.get("spawn_gen"),
-                    validation_wait=True,
-                    outcome="parked",
-                )
+            try:
+                self.resume_task(task, entry)
+                entry.pop("attention", None)
                 self.save()
-                print(
-                    f"{task}: left stopped because work is complete or waiting",
-                    file=sys.stderr,
-                )
-                continue
-            if published:
-                # Keep the pane's ownership token, but never credit the previous launch as this retry.
-                entry.update(
-                    generation=meta.get("spawn_gen"),
-                    outcome="stopped",
-                    retry_tx=uuid.uuid4().hex,
-                )
+            except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                # Task-local uncertainty must not strand unrelated work or its supervisor.
+                entry.update(attention=True, reason=str(error))
                 self.save()
-            tx = self.relaunch_tx(entry)
-            self.env["FM_VESSEL_RELAUNCH_TX"] = tx
-            print(f"{task}: restarting its worker...", file=sys.stderr)
-            result = self.relaunch(task)
-            if result.returncode:
-                self.check_recovery_pane(
-                    task, entry, self.panes(server).get(endpoint, []), replacement
-                )
-                if (
-                    self.check_task(task, entry, self.metadata(task))
-                    or self.agent_state(endpoint) != "dead"
-                ):
-                    sys.stderr.write(result.stderr or "")
-                    raise ValueError(
-                        f"{task}: relaunch did not complete; retry aheadfull to reconcile the original endpoint and transaction"
-                    )
-                self.defer_relaunch(task, entry, plain_reason(result.stderr))
-                continue
-            self.wait_for_turn(task, tx)
         self.receipt["phase"] = "complete"
         self.save()
         self.report_deferred()
+
+    def resume_task(self, task, entry):
+        if entry.get("deferred"):
+            return
+        meta = self.metadata(task)
+        published = self.check_task(task, entry, meta)
+        if entry["validation_wait"]:
+            # A pause declaration is not a durable owner, and a completed wait may clear.
+            if self.crew_waiting(task):
+                return
+            entry.update(validation_wait=False, outcome="stopped")
+            self.save()
+        server, replacement = self.recovery_server()
+        panes = self.panes(server)
+        token = self.receipt["token"]
+        endpoint = entry["identity"]["endpoint"]
+        current = panes.get(endpoint, [])
+        meta = self.metadata(task)
+        published = self.check_task(task, entry, meta)
+        if not current:
+            if (published or entry["outcome"] == "pending") and self.terminal_gone(
+                meta
+            ):
+                entry.update(
+                    generation=meta.get("spawn_gen"),
+                    terminal=meta.get("tmux_worker_terminal"),
+                    outcome="stopped",
+                    retry_tx=uuid.uuid4().hex,
+                )
+                published = False
+                self.save()
+            if entry["outcome"] != "stopped" or published:
+                raise ValueError(
+                    f"{task}: missing endpoint {endpoint} without a verified stop for this launch"
+                )
+            session, window = endpoint.split(":", 1)
+            if server is None:
+                self.prepare_socket_directory()
+                self.tmux(
+                    "new-session",
+                    "-d",
+                    "-s",
+                    session,
+                    "-c",
+                    self.options["FM_HOME"],
+                    ";",
+                    "set-option",
+                    "-g",
+                    "@fm-vessel-resume",
+                    token,
+                )
+                server = self.server()
+                if (
+                    server is None
+                    or self.tmux("show-options", "-gqv", "@fm-vessel-resume") != token
+                ):
+                    raise ValueError(
+                        "could not verify the newly created recovery tmux server"
+                    )
+                replacement = True
+                self.receipt["replacement_server"] = server
+                self.save()
+            elif (
+                session
+                not in self.tmux("list-sessions", "-F", "#{session_name}").splitlines()
+            ):
+                self.tmux(
+                    "new-session",
+                    "-d",
+                    "-s",
+                    session,
+                    "-c",
+                    self.options["FM_HOME"],
+                )
+            target = f"={session}:={window}"
+            self.tmux(
+                "new-window",
+                "-d",
+                "-t",
+                f"={session}:",
+                "-n",
+                window,
+                "-c",
+                entry["identity"]["worktree"],
+                ";",
+                "set-option",
+                "-w",
+                "-t",
+                target,
+                "@fm-vessel-resume",
+                token,
+                ";",
+                "set-option",
+                "-w",
+                "-t",
+                target,
+                "automatic-rename",
+                "off",
+            )
+            current = self.panes(server).get(endpoint, [])
+            if len(current) == 1:
+                entry["pane"] = current[0][:3]
+                self.save()
+        self.check_recovery_pane(task, entry, current, replacement)
+        state = self.agent_state(endpoint)
+        if state == "alive" and published:
+            self.wait_for_turn(task, self.relaunch_tx(entry))
+            return
+        if state == "alive" and entry["outcome"] == "pending":
+            print(f"{task}: left the original live worker intact", file=sys.stderr)
+            return
+        if state != "dead":
+            raise ValueError(
+                f"{task}: endpoint {endpoint} reads {state}; refusing to repeat an uncertain launch or stop"
+            )
+        if (published or "retry_tx" in entry) and self.crew_waiting(task):
+            entry.update(
+                generation=meta.get("spawn_gen"),
+                terminal=meta.get("tmux_worker_terminal"),
+                validation_wait=True,
+                outcome="parked",
+                retry_tx=uuid.uuid4().hex,
+            )
+            self.save()
+            print(
+                f"{task}: left stopped because work is complete or waiting",
+                file=sys.stderr,
+            )
+            return
+        if not self.receipt["shutdown"]:
+            raise ValueError(
+                f"{task}: vessel shutdown is incomplete; finish allstop before replacing stopped workers"
+            )
+        if published:
+            # Keep the pane's ownership token, but never credit the previous launch as this retry.
+            entry.update(
+                generation=meta.get("spawn_gen"),
+                terminal=meta.get("tmux_worker_terminal"),
+                outcome="stopped",
+                retry_tx=uuid.uuid4().hex,
+            )
+            self.save()
+        tx = self.relaunch_tx(entry)
+        self.env["FM_VESSEL_RELAUNCH_TX"] = tx
+        print(f"{task}: restarting its worker...", file=sys.stderr)
+        result = self.relaunch(task)
+        if result.returncode:
+            self.check_recovery_pane(
+                task, entry, self.panes(server).get(endpoint, []), replacement
+            )
+            if (
+                self.check_task(task, entry, self.metadata(task))
+                or self.agent_state(endpoint) != "dead"
+            ):
+                sys.stderr.write(result.stderr or "")
+                raise ValueError(
+                    f"{task}: relaunch did not complete; retry aheadfull to reconcile the original endpoint and transaction"
+                )
+            self.defer_relaunch(task, entry, plain_reason(result.stderr))
+            return
+        self.wait_for_turn(task, tx)
 
     def relaunch(self, task):
         return self.run(
@@ -826,23 +936,86 @@ fm_busy_source_trusted "$4" "$source"
             quiet=True,
         )
 
+    def deferred_current(self, task, entry):
+        """A completed receipt never grants authority over a reused task ID."""
+        try:
+            meta = self.metadata(task)
+            same = (
+                self.task_identity(task, meta) == entry["identity"]
+                and meta.get("spawn_gen") == entry["generation"]
+                and meta.get("control_relaunch_tx") != self.relaunch_tx(entry)
+                and (
+                    "terminal" not in entry
+                    or meta.get("tmux_worker_terminal") == entry["terminal"]
+                )
+            )
+        except (ValueError, OSError):
+            same = False
+        if not same:
+            entry.pop("deferred", None)
+            self.save()
+        return same
+
     def stopped_workers(self):
         stopped = []
         for task, entry in self.receipt["tasks"].items():
-            if not entry.get("deferred") or not (self.state / f"{task}.meta").is_file():
-                continue  # discarded since
+            if not entry.get("deferred") or not self.deferred_current(task, entry):
+                continue
             try:
-                if self.agent_state(entry["identity"]["endpoint"]) != "dead":
-                    continue  # restarted since
-            except (subprocess.CalledProcessError, OSError):
-                pass
+                server, replacement = self.recovery_server()
+                current = self.panes(server).get(entry["identity"]["endpoint"], [])
+                if current:
+                    self.check_recovery_pane(task, entry, current, replacement)
+                    if self.agent_state(entry["identity"]["endpoint"]) != "dead":
+                        raise ValueError("the deferred endpoint is not proven stopped")
+                if not self.worker_stopped(task):
+                    raise ValueError(
+                        "the deferred worker has no matching stop evidence"
+                    )
+            except (ValueError, subprocess.CalledProcessError, OSError) as error:
+                entry.update(attention=True, reason=str(error))
+                entry.pop("deferred", None)
+                self.save()
+                self.notify_primary(task, str(error), uncertain=True)
+                continue
             stopped.append(task)
         return stopped
+
+    def retry_deferred(self, task, entry):
+        if not self.deferred_current(task, entry):
+            return False
+        entry.pop("deferred", None)
+        entry["retry_tx"] = uuid.uuid4().hex
+        # A per-task retry must not revive the completed fleet snapshot after a crash.
+        entry["attention"] = True
+        self.save()
+        try:
+            self.resume_task(task, entry)
+            entry.pop("attention", None)
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            entry.update(attention=True, reason=str(error))
+            self.notify_primary(task, str(error), uncertain=True)
+        self.receipt["phase"] = "complete"
+        self.save()
+        return not (entry.get("deferred") or entry.get("attention"))
 
     def report_deferred(self):
         """Settle every worker recovery could not restart: ask the captain what to
         do with each one, or, with no terminal to ask on, say plainly what
         happens next and hand it to the primary."""
+        for task, entry in self.receipt["tasks"].items():
+            if not entry.get("attention"):
+                continue
+            if not (self.state / f"{task}.meta").exists():
+                entry.pop("attention", None)
+                self.save()
+                continue
+            reason = entry["reason"]
+            print(
+                f"{task}: recovery needs reconciliation ({reason}); no duplicate was launched.",
+                file=sys.stderr,
+            )
+            self.notify_primary(task, reason, uncertain=True)
         stopped = self.stopped_workers()
         if not stopped:
             return
@@ -878,21 +1051,30 @@ fm_busy_source_trusted "$4" "$source"
                         file=sys.stderr,
                     )
                     break
+                if choice in ("r", "d") and not self.deferred_current(task, entry):
+                    print(
+                        f"  {task}: its identity changed; the old recovery request was retired.",
+                        file=sys.stderr,
+                    )
+                    break
                 if choice == "r":
-                    entry["retry_tx"] = uuid.uuid4().hex
-                    self.save()
-                    self.env["FM_VESSEL_RELAUNCH_TX"] = entry["retry_tx"]
-                    result = self.relaunch(task)
-                    if result.returncode == 0:
+                    if self.retry_deferred(task, entry):
                         print(f"  {task}: restarted.", file=sys.stderr)
-                        entry.pop("deferred", None)
-                        self.save()
                         break
-                    entry["reason"] = plain_reason(result.stderr)
-                    self.save()
-                    print(f"  {task}: still failed: {entry['reason']}", file=sys.stderr)
+                    print(
+                        f"  {task}: still needs recovery: {entry.get('reason', 'identity changed')}",
+                        file=sys.stderr,
+                    )
+                    if entry.get("attention") or not entry.get("deferred"):
+                        break
                     continue
                 if choice == "d":
+                    if task not in self.stopped_workers():
+                        print(
+                            f"  {task}: no longer proven stopped; nothing was discarded.",
+                            file=sys.stderr,
+                        )
+                        break
                     result = self.run(
                         SCRIPTS / "fm-teardown.sh",
                         task,
@@ -916,14 +1098,20 @@ fm_busy_source_trusted "$4" "$source"
                     file=sys.stderr,
                 )
             if entry.get("deferred"):
-                self.notify_primary(task, reason)
+                self.notify_primary(task, entry.get("reason", reason))
 
-    def notify_primary(self, task, reason):
+    def notify_primary(self, task, reason, *, uncertain=False):
         message = (
             f"{task} could not be restarted after the vessel stop ({reason}); its work is saved. "
             f"Restart it (bin/fm-control.sh {task} relaunch) or, if the captain agrees, discard it."
         )
-        self.run(
+        if uncertain:
+            message = (
+                f"{task} recovery needs reconciliation ({reason}); its work is saved. "
+                "Inspect its current worker and validation ownership through the normal recovery "
+                "workflow. Do not infer it stopped or dispatch a duplicate. Other work may continue."
+            )
+        result = self.run(
             "bash",
             "-c",
             """set -eu
@@ -939,6 +1127,11 @@ fm_wake_queued_carries_locked check "$2" "$3" || fm_wake_append_locked check "$2
             check=False,
             quiet=True,
         )
+        if result.returncode:
+            print(
+                f"{task}: could not queue recovery notice: {result.stderr}",
+                file=sys.stderr,
+            )
 
     def defer_relaunch(self, task, entry, reason):
         print(f"{task}: could not restart ({reason})", file=sys.stderr)
@@ -946,18 +1139,48 @@ fm_wake_queued_carries_locked check "$2" "$3" || fm_wake_append_locked check "$2
         self.save()
 
     def wait_for_turn(self, task, tx):
+        entry = self.receipt["tasks"][task]
+        if entry.get("acknowledged_tx") == tx:
+            return
+        meta = self.metadata(task)
+        sources = self.run(
+            "bash",
+            "-c",
+            '. "$1/fm-busy-lib.sh"; fm_busy_sources_for_harness "$2"',
+            "bash",
+            SCRIPTS,
+            meta["harness"],
+        ).stdout.strip()
+        if not sources:
+            if (
+                meta.get("control_relaunch_tx") != tx
+                or self.agent_state(entry["identity"]["endpoint"]) != "alive"
+            ):
+                raise ValueError(f"{task}: replacement process was not confirmed")
+            entry.update(acknowledged_tx=tx, acknowledgement="process")
+            self.save()
+            print(
+                f"{task}: worker relaunched; this runtime does not expose native turn acknowledgement",
+                file=sys.stderr,
+            )
+            return
         deadline = time.monotonic() + 30
         while True:
             meta = self.metadata(task)
             if meta.get("control_relaunch_tx") == tx and self.turn_acknowledged(
                 task, meta
             ):
+                entry.update(acknowledged_tx=tx, acknowledgement="native-turn")
+                self.save()
                 print(
                     f"{task}: worker began processing its recovered instructions",
                     file=sys.stderr,
                 )
                 return
-            if time.monotonic() >= deadline:
+            if (
+                self.agent_state(entry["identity"]["endpoint"]) != "alive"
+                or time.monotonic() >= deadline
+            ):
                 raise ValueError(
                     f"{task}: replacement was published but no native turn was confirmed; inspect the existing worker, do not dispatch a duplicate"
                 )

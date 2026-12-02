@@ -16,7 +16,8 @@
 #   apply <state-dir> <id> <busy|idle|unknown> (--gen G | --current-gen)
 #         --source S --event E [--turn-ended]
 #       Append one lifecycle event: validate the gen against the armed
-#       sidecar, advance seq under the lock, atomically replace the record.
+#       sidecar, advance seq under the lock, atomically replace the record
+#       and persist native start evidence (fm_busy_turn_started in the library).
 #       A non-busy event also clears active stream evidence and closes any
 #       request ordering record, so a settled or unknown worker never leaves
 #       an observation standing.
@@ -129,6 +130,7 @@ fi
 
 REC=$(fm_busy_record_path "$STATE" "$ID")
 GEN_FILE=$(fm_busy_gen_path "$STATE" "$ID")
+START_FILE="$STATE/$ID.turn-started"
 LOCK="$REC.lock"
 
 # Portable mtime in epoch seconds. macOS (BSD) stat uses `-f <fmt>`; Linux (GNU)
@@ -216,7 +218,7 @@ if [ "$CMD" = arm ]; then
   lock_acquire || exit 1
   {
     printf '%s\n' "$GEN" > "$GEN_FILE.tmp.$$" && mv -f "$GEN_FILE.tmp.$$" "$GEN_FILE" \
-      && write_record "$GEN" 1 && rm -f "$STATE/$ID.progress" && clear_stream_incarnation
+      && write_record "$GEN" 1 && rm -f "$STATE/$ID.progress" "$START_FILE" && clear_stream_incarnation
   } || { lock_release; umask "$old_umask"; echo "error: arm failed for $ID" >&2; exit 1; }
   lock_release
   umask "$old_umask"
@@ -239,7 +241,7 @@ fi
 lock_acquire || { umask "$old_umask"; exit 1; }
 CURRENT=$(fm_busy_current_gen "$STATE" "$ID") || {
   if [ "$CMD" = retire ] && [ ! -e "$GEN_FILE" ] && [ ! -L "$GEN_FILE" ]; then
-    if ! { rm -f "$REC" "$STATE/$ID.progress" && clear_stream_incarnation; }; then
+    if ! { rm -f "$REC" "$STATE/$ID.progress" "$START_FILE" && clear_stream_incarnation; }; then
       lock_release
       umask "$old_umask"
       echo "error: busy-state retirement failed for $ID" >&2
@@ -264,7 +266,7 @@ if [ "$GEN" != "$CURRENT" ]; then
   exit 1
 fi
 if [ "$CMD" = retire ]; then
-  if ! { rm -f "$GEN_FILE" "$REC" "$STATE/$ID.progress" && clear_stream_incarnation; }; then
+  if ! { rm -f "$GEN_FILE" "$REC" "$STATE/$ID.progress" "$START_FILE" && clear_stream_incarnation; }; then
     lock_release
     umask "$old_umask"
     echo "error: busy-state retirement failed for $ID" >&2
@@ -345,6 +347,20 @@ write_record "$GEN" $((OLD_SEQ + 1)) || {
 }
 if [ "$NEW_STATE" != busy ]; then
   clear_stream || { lock_release; exit 1; }
+else
+  # Harness identity belongs to the reader; retain the source for its trust check.
+  case "$SOURCE" in
+    fm-spawn|fm-interrupt|fm-recovery) : ;;
+    *)
+      if ! { printf 'v1 gen=%s source=%s\n' "$GEN" "$SOURCE" > "$START_FILE.tmp.$$" &&
+        mv -f "$START_FILE.tmp.$$" "$START_FILE"; }; then
+        lock_release
+        umask "$old_umask"
+        echo "error: turn-start evidence write failed for $ID" >&2
+        exit 1
+      fi
+      ;;
+  esac
 fi
 umask "$old_umask"
 # Best effort: the record already settled, so a failed touch never refuses it.

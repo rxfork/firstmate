@@ -363,6 +363,30 @@ fm_busy_source_trusted() {  # <harness> <source>
   return 1
 }
 
+# fm_busy_turn_started: durable proof that a native turn began in <gen>, not
+# that it is still busy. The writer atomically records accepted busy applies in
+# state/<id>.turn-started as: v1 gen=<token> source=<token>
+# Arm never supplies proof; arm and retire clear it. Idle/unknown applies leave
+# it intact, so session-end cannot erase a start or manufacture one. Firstmate
+# sources never count; native sources must pass fm_busy_source_trusted for the
+# supplied harness. Missing, malformed, stale, or locked evidence fails closed.
+fm_busy_turn_started() {  # <state-dir> <id> <harness> <gen>; status only
+  [ "$#" -eq 4 ] || return 1
+  local state=$1 id=$2 harness=$3 gen=$4 line source extra
+  fm_busy_token_valid "$id" && fm_busy_token_valid "$gen" || return 1
+  [ ! -e "$state/$id.busy-state.lock" ] || return 1
+  [ "$(fm_busy_current_gen "$state" "$id")" = "$gen" ] || return 1
+  { IFS= read -r line && ! IFS= read -r extra && [ -z "$extra" ]; } \
+    2>/dev/null < "$state/$id.turn-started" || return 1
+  source=${line##* source=}
+  [ "$line" = "v1 gen=$gen source=$source" ] || return 1
+  fm_busy_token_valid "$source" || return 1
+  case "$source" in fm-spawn|fm-interrupt|fm-recovery) return 1 ;; esac
+  fm_busy_source_trusted "$harness" "$source" || return 1
+  [ "$(fm_busy_current_gen "$state" "$id")" = "$gen" ] &&
+    [ ! -e "$state/$id.busy-state.lock" ]
+}
+
 # fm_busy_record_read: parse and validate state/<id>.busy-state against the
 # armed gen. Prints "<state> <source> <event> <seq>" for a valid record.
 # Non-zero returns name the reason on stdout instead:

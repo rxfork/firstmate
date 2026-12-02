@@ -2621,8 +2621,9 @@ if [ "$RELAUNCH" -eq 1 ]; then
   RELAUNCH_STATE=$(fm_control_agent_state "$BACKEND" "$RELAUNCH_TARGET" "$RELAUNCH_META")
   if [ "$SPAWN_CONTROL_PARENT" = 1 ] && [ "${FM_CONTROL_STOP_ATTESTED:-}" = "$ID" ]; then
     # Only the audited, lock-owning control transaction can authorize this launch.
+    RELAUNCH_STATE=$(fm_backend_agent_state "$BACKEND" "$RELAUNCH_TARGET")
     if [ "$BACKEND" != tmux ] || [ -z "${FM_ANCHOR:-}" ] ||
-      [ -n "$(fm_meta_get "$RELAUNCH_META" tmux_worker_terminal)" ] ||
+      ! fm_control_tmux_attestation_allowed "$RELAUNCH_META" ||
       ! [[ "$RELAUNCH_STATE" = missing || "$RELAUNCH_STATE" = dead ]]; then
       echo "error: task $ID changed after its operator stop attestation; refusing the replacement" >&2
       exit 1

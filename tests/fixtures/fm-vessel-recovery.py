@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -51,6 +52,8 @@ if mode == "tmux":
                     f"{name}\t@{pane['index']}\t%{pane['index']}\t{pane['pid']}\t{pane['cwd']}"
                 )
     elif command == "kill-server":
+        if (world / "fail-server-stop").exists():
+            sys.exit("fixture refused server stop")
         sock.unlink()
         os.kill(server["pid"], signal.SIGTERM)
         server["panes"] = {}
@@ -72,7 +75,7 @@ if mode == "tmux":
         if session not in server["sessions"] or name in panes:
             sys.exit("missing session or duplicate endpoint")
         panes[name] = {
-            "index": len(panes) + 1,
+            "index": max((pane["index"] for pane in panes.values()), default=0) + 1,
             "pid": server["pane_pid"],
             "cwd": args[args.index("-c") + 1],
             "state": "dead",
@@ -81,7 +84,13 @@ if mode == "tmux":
         save()
         if (world / "fail-window").exists():
             (world / "fail-window").unlink()
-            sys.exit("fixture lost window publication acknowledgement")
+            print(
+                "fixture lost window publication acknowledgement",
+                file=sys.stderr,
+                flush=True,
+            )
+            os.kill(os.getppid(), signal.SIGKILL)
+            sys.exit(1)
     elif command == "show-options":
         if "-t" not in args:
             print(server.get("token", ""))
@@ -92,9 +101,14 @@ if mode == "tmux":
         sys.exit(f"unexpected tmux command: {args}")
 elif mode == "crew":
     print(
-        "state: parked · source: run-step"
-        if args[0] == "parked" or (world / f"{args[0]}-now-waiting").exists()
-        else "state: working · source: pane"
+        "state: paused · source: status"
+        if (world / f"{args[0]}-paused").exists()
+        else (
+            "state: parked · source: run-step"
+            if (args[0] == "parked" and not (world / "parked-wait-cleared").exists())
+            or (world / f"{args[0]}-now-waiting").exists()
+            else "state: working · source: pane"
+        )
     )
 elif mode == "watch":
     pass
@@ -124,7 +138,26 @@ elif mode == "control":
         for line in meta.read_text().splitlines()
         if line.startswith("window=")
     )
-    pane = server["panes"][endpoint]
+    pane = server["panes"].get(endpoint)
+    if pane is None:
+        terminal = dict(
+            line.split("=", 1) for line in meta.read_text().splitlines()
+        ).get("tmux_worker_terminal")
+        if (
+            verb != "exit"
+            or not terminal
+            or subprocess.call(
+                [
+                    sys.executable,
+                    str(world / "core/bin/fm-tmux-worker.py"),
+                    "gone",
+                    terminal,
+                ]
+            )
+        ):
+            sys.exit("missing endpoint without proven terminal absence")
+        print(f"endpoint-gone {task} harness=pi")
+        sys.exit(0)
     if verb == "exit":
         if (world / "refuse-stop").exists() and task == "dirty":
             sys.exit("fixture refused to stop")
@@ -133,9 +166,9 @@ elif mode == "control":
         print(f"stopped {task} harness=pi")
     elif verb == "relaunch":
         tx = os.environ["FM_VESSEL_RELAUNCH_TX"]
-        assert f"control_relaunch_tx={tx}" not in meta.read_text().splitlines(), (
-            "reusing a published transaction would credit the old launch"
-        )
+        assert (
+            f"control_relaunch_tx={tx}" not in meta.read_text().splitlines()
+        ), "reusing a published transaction would credit the old launch"
         if (world / f"{task}-backlog-done").exists():
             sys.exit(
                 f"error: this home's backlog item {task} is not dispatchable in state done no no"
@@ -175,9 +208,20 @@ elif mode == "control":
             f"v1 gen={generation} seq=1 state=busy source=pi-ext event=agent-start ts=1\n"
         )
         pane["state"] = "alive"
+        if (world / "session-end-only").exists():
+            (state / f"{task}.busy-state").write_text(
+                f"v1 gen={generation} seq=1 state=idle source=pi-ext event=session-end ts=1\n"
+            )
+            pane["state"] = "dead"
         save()
         if (world / "fail-launch").exists():
             (world / "fail-launch").unlink()
-            sys.exit("fixture interrupted after publishing the replacement")
+            print(
+                "fixture interrupted after publishing the replacement",
+                file=sys.stderr,
+                flush=True,
+            )
+            os.kill(os.getppid(), signal.SIGKILL)
+            sys.exit(1)
     else:
         sys.exit(f"unexpected lifecycle verb: {verb}")

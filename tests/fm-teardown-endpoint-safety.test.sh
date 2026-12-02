@@ -17,6 +17,7 @@ make_case() {  # <name>
     "$TMP_ROOT/$dir/home/config" "$TMP_ROOT/$dir/fakebin" \
     "$TMP_ROOT/$dir/worktree" "$TMP_ROOT/$dir/project"
   git init -q "$TMP_ROOT/$dir/project"
+  fm_git_init_commit "$TMP_ROOT/$dir/worktree"
   : > "$TMP_ROOT/$dir/worktree/sentinel"
   : > "$TMP_ROOT/$dir/runtime.log"
   cat > "$TMP_ROOT/$dir/fakebin/tmux" <<'SH'
@@ -327,8 +328,8 @@ test_metadata_lock_serializes_destructive_cleanup() {
 
   : > "$release"
   wait "$holder" || fail "metadata lock holder failed"
-  wait "$teardown_pid"; rc=$?
-  expect_code 0 "$rc" "teardown should complete after the metadata writer releases"
+  rc=0; wait "$teardown_pid" || rc=$?
+  expect_code 0 "$rc" "teardown should complete after the metadata writer releases: $(< "$dir/stderr")"
   assert_absent "$dir/home/state/$id.meta" \
     "serialized teardown left a task record that a completed writer could resurrect"
   pass "fm-teardown: destructive cleanup serializes with metadata writers"
@@ -1253,6 +1254,8 @@ test_own_and_absent_slot_claims_still_tear_down() {
 # may be on macOS.
 write_close_failing_tmux_shim() {  # <dir> <socket-name> <real-tmux>
   local dir=$1 socket=$2 real=$3
+  # Process-group cleanup may end the shell before close; keep the endpoint to test the close itself.
+  (cd "$dir" && env -u TMUX -u TMUX_PANE "$real" -S "$socket" set-option -g remain-on-exit on 2>/dev/null) || true
   cat > "$dir/fakebin/tmux" <<SH
 #!/usr/bin/env bash
 set -u

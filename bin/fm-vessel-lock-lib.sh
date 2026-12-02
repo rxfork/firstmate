@@ -48,6 +48,16 @@ fm_vessel_guard_mutation() {  # <script> [args...]; re-exec once under a shared 
         printf 'error: vessel recovery is pending; finish allstop/aheadfull before mutating tasks\n' >&2
         return 1
       fi
+      if ! jq -e '.body.shutdown == true' "$receipt" >/dev/null; then
+        # Keep the supervisor and stop controls available, never add writers over an incomplete stop.
+        case "${script##*/}:${2:-}" in
+          fm-control.sh:exit|fm-control.sh:interrupt) ;;
+          *)
+            printf 'error: vessel shutdown is incomplete; finish allstop before starting or replacing workers\n' >&2
+            return 1
+            ;;
+        esac
+      fi
     fi
     return 0
   fi

@@ -111,7 +111,7 @@ It waits for the old terminal processes to exit before the ordinary relaunch can
 A recorded session number alone is not sufficient to signal a process: the leader's start identity must match, or a surviving process must match an identity audited by an earlier stop attempt for that terminal.
 Jobs that deliberately detached from the terminal are outside this automatic stop and must be reconciled separately if they can still write.
 
-For a legacy record without a terminal identity, first verify that the original worker and its writer jobs are stopped.
+When no matching [vessel stop proof](vessels.md#locks-and-stopping-work) exists and the terminal identity is absent or belongs to an inaccessible prior boot or PID namespace, first verify that the original worker and its writer jobs are stopped.
 Then the operator can run `fm-control.sh <task-id> relaunch --confirm-stopped <same-task-id> --stop-evidence '<how you verified the stop>' --note '<progress>'`.
 The attestation is not inferred from an absent window and is never supplied by automated supervision.
 It cannot override a live or ambiguous pane or be reused once a replacement has published its own identity.
@@ -126,7 +126,7 @@ An unavailable audit file prevents attestation and signaling; investigate that e
 A Herdr pane or workspace, or a Rex block, can be destroyed out from under a live task by churn, a session restart, or a stopped Rex server.
 The task's worktree, branch, commits, and uncommitted changes all survive that; only its terminal does not.
 
-Reclaim is supported for Herdr, Rex, and local Linux vessel tmux workers that have a recorded terminal identity.
+Reclaim is supported for Herdr, Rex, and local Linux vessel tmux workers with a recorded terminal identity or matching [vessel stop proof](vessels.md#locks-and-stopping-work).
 
 Two endpoint verdicts are agent-free, and both license a relaunch:
 
@@ -147,7 +147,7 @@ An unreachable endpoint can still hold the live agent a rebind would duplicate, 
   [Rex's server-stop limits](rex-backend.md#active-limits) distinguish a restored shell from a missing block.
   A block that is still there is classified from its process view, so `dead` is adopted and `alive` refuses ([`docs/rex-backend.md`](rex-backend.md) "Cleanup and the absence proof").
   Rex's passive reads never start a server, so a stopped Rex server reads `unreadable` rather than `missing`; a Rex `unreadable` therefore goes through this recheck too, and still refuses unless the recheck settles it.
-- **Local vessel tmux can prove it with a recorded Linux terminal identity.** Vessel launches and relaunches record the pane's terminal session with its boot, PID namespace, and leader start time.
+- **Local vessel tmux can prove it with a recorded Linux terminal identity or matching vessel stop proof.** Vessel launches and relaunches record the pane's terminal session with its boot, PID namespace, and leader start time.
   When its window is missing, any surviving process in the original session prevents recovery, even if tmux no longer answers.
   In the same boot and namespace, with no remaining terminal processes, relaunch makes one new window at the vessel socket in the recorded session and reuses the existing worktree.
   This check does not cover detached services that deliberately leave the terminal session.
@@ -219,7 +219,7 @@ The worktree and the task's records are unaffected either way.
   Only a positively classified state acts; a Rex `unreadable` acts only once the absence proof above settles it.
 - `exit`'s composer-empty check, above, is itself a fail-closed boundary that `relaunch` inherits by stopping the old agent through `exit`.
 - `fm-spawn --relaunch` independently refuses unless the endpoint is positively agent-free - either a `dead` endpoint that survives, or a Herdr or Rex endpoint proven gone by the absence proof above - so a replacement can never join a live agent.
-  An `alive`, `ambiguous`, or `unreadable` verdict all refuse (a Rex `unreadable` after the absence proof cannot settle it), and so does any endpoint whose absence is not provable, which on tmux is every `missing`; absence is claimed only from positive evidence of it.
+  An `alive`, `ambiguous`, or `unreadable` verdict all refuse (a Rex `unreadable` after the absence proof cannot settle it), and so does any endpoint whose absence is not provable; a missing tmux label alone proves nothing.
   For a ship or scout it also refuses, by name, a recorded worktree that is the home, the code root, or the recorded project repository's primary checkout (the worktree's git dir is the recorded project's common git dir - the same boundary fresh spawn's isolation check draws, so a standalone clone passes this isolation check), so a worker only ever comes back in its own task worktree.
   This check lives only in the launch owner, so on the `relaunch` verb it fires after the old agent has stopped and the transaction ends as a failed launch.
   It also requires the shell to be in the recorded worktree: every backend but Orca (which owns its own task worktree with no current-path probe) gets one explicit `cd` to the recorded path (Herdr, whose shell may not be ready for it, gets one resend if the path has not moved after about 10 seconds), then a pre-launch path read that refuses before any harness starts unless it confirms the endpoint is sitting in the recorded copy.

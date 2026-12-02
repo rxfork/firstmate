@@ -310,7 +310,13 @@ def stop_vessel(anchor, record, approved=None, recovery=None, lock_fd=None):
         return result.stdout.splitlines()
 
     shells = set()
-    has_server = recovery.stop_workers() if recovery is not None else socket.is_socket()
+    worker_errors = []
+    has_server = (
+        recovery.stop_workers(worker_errors)
+        if recovery is not None
+        else socket.is_socket()
+    )
+    errors.extend(worker_errors)
     if has_server and recovery is None:
         windows = tmux("list-windows", "-a", "-F", "#{session_name}:#{window_name}")
         for path in Path(options["FM_STATE_OVERRIDE"]).glob("*.meta"):
@@ -372,6 +378,12 @@ def stop_vessel(anchor, record, approved=None, recovery=None, lock_fd=None):
             (item["pid"], item["start"]) for item in vessel_processes(anchor, record)
         }
         remaining = [item for item in remaining if (item["pid"], item["start"]) in live]
+        if recovery is not None and worker_errors:
+            # An approved scoped signal may have satisfied a previously refused agent exit.
+            errors = [error for error in errors if error not in worker_errors]
+            worker_errors = []
+            recovery.stop_workers(worker_errors)
+            errors.extend(worker_errors)
     requested = False
     if remaining or errors:
         if primary:

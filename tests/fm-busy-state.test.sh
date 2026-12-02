@@ -275,10 +275,14 @@ test_retire_missing_sidecar_is_idempotent() {
   local state gen
   state=$(new_state_dir retire-missing)
   gen=$("$EV" arm "$state" t1)
+  "$EV" apply "$state" t1 busy --gen "$gen" --source pi-ext --event agent-start || fail "start failed"
+  fm_busy_turn_started "$state" t1 pi "$gen" || fail "start not proven"
   rm -f "$state/t1.busy-gen"
+  if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "orphan start evidence was trusted"; fi
 
   "$EV" retire "$state" t1 --gen "$gen" || fail "exact-gen retire rejected a missing sidecar"
   [ ! -e "$state/t1.busy-state" ] || fail "retire left an orphan record behind"
+  [ ! -e "$state/t1.turn-started" ] || fail "retire left orphan start evidence behind"
   "$EV" retire "$state" t1 --gen "$gen" || fail "repeated exact-gen retire was not idempotent"
   "$EV" retire "$state" t1 --current-gen || fail "current-gen retire was not idempotent"
 
@@ -289,6 +293,136 @@ test_retire_missing_sidecar_is_idempotent() {
   fi
   [ -e "$state/t1.busy-state" ] || fail "retire removed the record for a malformed existing sidecar"
   pass "retire treats only an absent sidecar as already retired"
+}
+
+# --- durable native turn-start proof ------------------------------------------
+
+test_turn_started_survives_end() {
+  local state gen harness source event
+  while read -r harness source event; do
+    state=$(new_state_dir "turn-started-$harness")
+    gen=$("$EV" arm "$state" t1) || fail "arm failed"
+    if fm_busy_turn_started "$state" t1 "$harness" "$gen"; then fail "arm proved a start"; fi
+    "$EV" apply "$state" t1 busy --gen "$gen" --source "$source" --event "$event" \
+      || fail "$harness start failed"
+    fm_busy_turn_started "$state" t1 "$harness" "$gen" || fail "$harness start not proven"
+    "$EV" apply "$state" t1 idle --gen "$gen" --source "$source" --event session-end --turn-ended \
+      || fail "$harness end failed"
+    [ "$(fm_busy_classify tmux w1 "$harness" t1 "$state")" = "idle $source" ] \
+      || fail "session-end did not replace current busy state"
+    fm_busy_turn_started "$state" t1 "$harness" "$gen" || fail "$harness end erased start proof"
+    "$EV" apply "$state" t1 unknown --gen "$gen" --source fm-recovery --event relaunch \
+      || fail "recovery reset failed"
+    fm_busy_turn_started "$state" t1 "$harness" "$gen" || fail "reset erased start proof"
+    "$EV" apply "$state" t1 busy --gen "$gen" --source fm-spawn --event launch-brief \
+      || fail "synthetic busy failed"
+    fm_busy_turn_started "$state" t1 "$harness" "$gen" || fail "synthetic busy erased native proof"
+  done <<'CASES'
+claude claude-hook user-prompt-submit
+opencode opencode-plugin session-execution-started
+pi pi-ext agent-start
+pi-signed pi-ext agent-start
+omp omp-ext agent-start
+gemini gemini-hook before-agent
+devin devin-hook user-prompt-submit
+cortex cortex-hook user-prompt-submit
+hermes hermes-hook agent-start
+commandcode commandcode-mod run-start
+polytoken polytoken-hook pre-user-prompt
+kiro kiro-hook user-prompt-submit
+CASES
+  pass "native start proof survives session-end and recovery resets across trusted adapters"
+}
+
+test_turn_started_requires_native_busy() {
+  local state gen source verdict
+  state=$(new_state_dir turn-started-no-start)
+  gen=$("$EV" arm "$state" t1) || fail "arm failed"
+  for verdict in idle unknown; do
+    "$EV" apply "$state" t1 "$verdict" --gen "$gen" --source pi-ext --event session-end --turn-ended \
+      || fail "session-end failed"
+    if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "session-end alone proved a start"; fi
+  done
+  "$EV" progress "$state" t1 --gen "$gen" || fail "progress failed"
+  if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "progress proved a start"; fi
+  for source in fm-spawn fm-interrupt fm-recovery; do
+    "$EV" apply "$state" t1 busy --gen "$gen" --source "$source" --event agent-start \
+      || fail "synthetic busy failed"
+    if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "$source proved a native start"; fi
+  done
+  pass "session-end, progress, and synthetic busy never prove a native start"
+}
+
+test_turn_started_checks_source_trust() {
+  local state gen harness source
+  state=$(new_state_dir turn-started-trust)
+  gen=$("$EV" arm "$state" t1) || fail "arm failed"
+  "$EV" apply "$state" t1 busy --gen "$gen" --source pi-ext --event agent-start || fail "start failed"
+  fm_busy_turn_started "$state" t1 pi "$gen" || fail "Pi start not proven"
+  for harness in claude opencode grok muse cursor codex kimi unknown; do
+    if fm_busy_turn_started "$state" t1 "$harness" "$gen"; then fail "$harness trusted Pi's start"; fi
+  done
+  for source in untrusted codex-hook codex-appserver kimi-hook kimi-wire; do
+    "$EV" apply "$state" t1 busy --gen "$gen" --source "$source" --event agent-start || fail "apply failed"
+    for harness in pi codex kimi unknown; do
+      if fm_busy_turn_started "$state" t1 "$harness" "$gen"; then fail "$harness trusted $source"; fi
+    done
+  done
+  pass "start proof obeys harness source isolation and existing verification gates"
+}
+
+test_turn_started_is_generation_bound() {
+  local state gen next
+  state=$(new_state_dir turn-started-gen)
+  if fm_busy_turn_started "$state" t1 pi missing; then fail "unarmed task proved a start"; fi
+  gen=$("$EV" arm "$state" t1) || fail "arm failed"
+  "$EV" apply "$state" t1 busy --gen "$gen" --source pi-ext --event agent-start || fail "start failed"
+  fm_busy_turn_started "$state" t1 pi "$gen" || fail "start not proven"
+  if fm_busy_turn_started "$state" t1 pi wrong-gen; then fail "wrong gen proved a start"; fi
+  if fm_busy_turn_started "$state" t1 pi ''; then fail "empty gen proved a start"; fi
+  mkdir "$state/t1.busy-state.lock"
+  if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "locked evidence was trusted"; fi
+  rmdir "$state/t1.busy-state.lock"
+  next=$("$EV" arm "$state" t1 --source pi-ext --event agent-start) || fail "rearm failed"
+  [ ! -e "$state/t1.turn-started" ] || fail "rearm retained start evidence"
+  if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "old gen remained proven"; fi
+  if fm_busy_turn_started "$state" t1 pi "$next"; then fail "native-looking arm proved a start"; fi
+  if "$EV" apply "$state" t1 busy --gen "$gen" --source pi-ext --event agent-start 2>/dev/null; then
+    fail "stale start was accepted"
+  fi
+  if fm_busy_turn_started "$state" t1 pi "$next"; then fail "stale start proved replacement"; fi
+  "$EV" apply "$state" t1 busy --gen "$next" --source pi-ext --event agent-start || fail "new start failed"
+  fm_busy_turn_started "$state" t1 pi "$next" || fail "replacement start not proven"
+  if "$EV" retire "$state" t1 --gen "$gen" 2>/dev/null; then fail "stale retire accepted"; fi
+  fm_busy_turn_started "$state" t1 pi "$next" || fail "stale retire erased proof"
+  "$EV" retire "$state" t1 --gen "$next" || fail "retire failed"
+  [ ! -e "$state/t1.turn-started" ] || fail "retire retained start evidence"
+  if fm_busy_turn_started "$state" t1 pi "$next"; then fail "retired gen proved a start"; fi
+  if "$EV" apply "$state" t1 busy --gen "$next" --source pi-ext --event agent-start 2>/dev/null; then
+    fail "retired start was accepted"
+  fi
+  if fm_busy_turn_started "$state" t1 pi "$next"; then fail "late event revived retired proof"; fi
+  pass "start proof is generation-bound, lock-aware, and invalidated by rearm and retire"
+}
+
+test_turn_started_rejects_corrupt_or_stale_evidence() {
+  local state gen next proof bad
+  state=$(new_state_dir turn-started-corrupt)
+  gen=$("$EV" arm "$state" t1) || fail "arm failed"
+  "$EV" apply "$state" t1 busy --gen "$gen" --source pi-ext --event agent-start || fail "start failed"
+  fm_busy_turn_started "$state" t1 pi "$gen" || fail "start not proven"
+  proof=$(cat "$state/t1.turn-started")
+  for bad in garbage "${proof/v1/v0}" "$proof extra" "$proof"$'\nsecond line'; do
+    printf '%s\n' "$bad" > "$state/t1.turn-started"
+    if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "malformed evidence proved a start"; fi
+  done
+  printf '%s\nunterminated' "$proof" > "$state/t1.turn-started"
+  if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "unterminated extra line was trusted"; fi
+  next=$("$EV" arm "$state" t1) || fail "rearm failed"
+  printf '%s\n' "$proof" > "$state/t1.turn-started"
+  if fm_busy_turn_started "$state" t1 pi "$next"; then fail "stale evidence proved a new start"; fi
+  if fm_busy_turn_started "$state" t1 pi "$gen"; then fail "stale evidence proved an old gen"; fi
+  pass "malformed and stale start evidence fail closed"
 }
 
 # --- stale event rejection ----------------------------------------------------
@@ -816,6 +950,11 @@ SH
   pass "failed close invalidates observation before persistence and denies late replay"
 }
 
+test_turn_started_survives_end
+test_turn_started_requires_native_busy
+test_turn_started_checks_source_trust
+test_turn_started_is_generation_bound
+test_turn_started_rejects_corrupt_or_stale_evidence
 test_model_stream_close_failure_invalidates_observation
 test_model_stream_lifecycle_is_fenced
 test_progress_is_generation_bound_and_not_semantic_state

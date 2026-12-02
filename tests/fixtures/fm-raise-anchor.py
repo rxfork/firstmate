@@ -166,6 +166,8 @@ service = services / "no-mistakes"
 service.write_text(
     f"#!{real_python}\n"
     "import pathlib, sys\n"
+    "if sys.argv[1:] == [\'daemon\', \'status\']:\n"
+    "    print(\'daemon running\'); sys.exit(0)\n"
     f"log = pathlib.Path({str(service_log)!r})\n"
     "with log.open('a') as output: output.write(' '.join(sys.argv[1:]) + '\\n')\n"
     f"sys.exit(0 if sys.argv[1:] == ['daemon', 'stop', '--force'] and not pathlib.Path({str(force_failure)!r}).exists() else 1)\n"

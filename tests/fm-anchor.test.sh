@@ -672,6 +672,8 @@ sailing_stops_registered_work_without_discarding_state() (
   printf 'kind=ship\nwindow=firstmate:fm-%s\nworktree=%s\nproject=%s\nharness=pi\nmode=local-only\nbranch=%s\n' \
     "$task" "$TREEHOUSE_ROOT/$task" "$project" "$task" > "$FM_STATE_OVERRIDE/$task.meta"
   printf 'uncommitted work\n' > "$TREEHOUSE_ROOT/$task/file"
+  # The destination rechecks current waiting ownership with the real classifier.
+  printf 'pr=https://example.invalid/pull/7\nhead=abc\nparked_at=1\n' > "$FM_STATE_OVERRIDE/$task.review-park"
   touch "$NM_HOME/fixture-daemon-running"
   if [ "$already_stopped" = yes ]; then
     bash "$FM_FIXTURE_WORLD/source-core/bin/fm-anchor.sh" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'source allstop failed'
@@ -1447,6 +1449,241 @@ recovery_bind_socket() {
   python3 -c 'import socket, sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$recovery_socket"
 }
 
+incomplete_stop_cannot_admit_new_writers() (
+  local world="$TMP_ROOT/incomplete-writer" pid output
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  env -i FM_HOME="$FM_HOME" /bin/sleep 60 & pid=$!
+  if bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null 2>&1; then
+    kill "$pid"; fail 'allstop ignored a surviving scoped writer'
+  fi
+  output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) || fail 'incomplete task recovery blocked access to its supervisor'
+  [ -f "$world/primary" ] && [ ! -e "$world/launches" ] || fail 'incomplete shutdown started a replacement over the surviving writer'
+  if output=$(bash "$ROOT/bin/fm-control.sh" dirty relaunch --note 'Do not start over the surviving writer.' 2>&1); then
+    kill "$pid"; fail 'ordinary control bypassed the incomplete stop'
+  fi
+  assert_contains "$output" 'shutdown is incomplete' 'ordinary control must name the actual prerequisite'
+  kill "$pid"; wait "$pid" 2>/dev/null || true
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'allstop could not finish after the writer stopped'
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'completed shutdown could not recover'
+  [ "$(< "$world/launches")" = dirty ] || fail 'verified stop did not recover exactly once'
+  pass 'supervisor access does not allow new writers over an incomplete shutdown'
+)
+
+completed_retry_does_not_restore_obsolete_fleet_constraints() (
+  local world="$TMP_ROOT/retry-after-cleanup"
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  recovery_add_task "$world" later firstmate
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  touch "$world/dirty-backlog-done"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null 2>&1 || fail 'initial deferral failed'
+  rm "$world/dirty-backlog-done" "$FM_STATE_OVERRIDE/later.meta"
+  touch "$world/fail-launch"
+  if python3 - "$world/core/bin" "$FM_ANCHOR" <<'PY'
+import fcntl, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from fm_vessel_recovery import Recovery
+anchor = Path(sys.argv[2])
+record = json.loads((anchor / ".firstmate/flagship.json").read_text())
+with (anchor / ".firstmate/flagship.lock").open() as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    recovery = Recovery(anchor, record, lock.fileno())
+    recovery.retry_deferred("dirty", recovery.receipt["tasks"]["dirty"])
+PY
+  then fail 'publication crash did not interrupt the individual retry'; fi
+  jq -e '.body.phase == "complete" and .body.tasks.dirty.attention' "$FM_STATE_OVERRIDE/.vessel-recovery.json" >/dev/null || fail 'individual retry revived the historical fleet transaction'
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'unrelated cleanup stranded the interrupted retry'
+  [ "$(< "$world/launches")" = $'later\ndirty' ] || fail 'interrupted retry duplicated the published worker'
+  pass 'individual recovery survives a crash after unrelated tasks have been cleaned up'
+)
+
+original_server_adopts_its_recovery_window_after_a_crash() (
+  local world="$TMP_ROOT/original-server-window"
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  touch "$world/fail-server-stop"
+  if bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null 2>&1; then fail 'server stop refusal was ignored'; fi
+  jq 'del(.panes["firstmate:fm-dirty"])' "$world/tmux.json" > "$world/next.json"
+  mv "$world/next.json" "$world/tmux.json"
+  touch "$world/fail-window"
+  if bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null 2>&1; then fail 'window publication crash did not interrupt recovery'; fi
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'original server rejected its own recovery-tagged window'
+  [ "$(< "$world/launches")" = dirty ] || fail 'window recovery did not launch exactly once'
+  pass 'recovery tokens bridge window publication crashes on both original and replacement servers'
+)
+
+stop_proof_is_bound_to_the_worker_generation() (
+  local world="$TMP_ROOT/proof-binding" mode
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'initial aheadfull failed'
+  cp "$FM_STATE_OVERRIDE/parked.meta" "$world/original.meta"
+  cp "$FM_STATE_OVERRIDE/.vessel-recovery.json" "$world/original.receipt"
+  for mode in generation terminal transaction identity checksum; do
+    cp "$world/original.meta" "$FM_STATE_OVERRIDE/parked.meta"
+    cp "$world/original.receipt" "$FM_STATE_OVERRIDE/.vessel-recovery.json"
+    case "$mode" in
+      generation) printf 'spawn_gen=new-worker\n' >> "$FM_STATE_OVERRIDE/parked.meta" ;;
+      terminal) printf 'tmux_worker_terminal=changed\n' >> "$FM_STATE_OVERRIDE/parked.meta" ;;
+      transaction) printf 'control_relaunch_tx=%s\n' "$(jq -r .body.token "$world/original.receipt")" >> "$FM_STATE_OVERRIDE/parked.meta" ;;
+      identity) printf 'home=/another-home\n' >> "$FM_STATE_OVERRIDE/parked.meta" ;;
+      checksum) printf '{}\n' > "$FM_STATE_OVERRIDE/.vessel-recovery.json" ;;
+    esac
+    if python3 "$ROOT/bin/fm-vessel.py" _worker-stopped --anchor "$FM_ANCHOR" --task-record "$FM_STATE_OVERRIDE/parked.meta" >/dev/null 2>&1; then
+      fail "stop proof survived changed $mode"
+    fi
+  done
+  cp "$world/original.meta" "$FM_STATE_OVERRIDE/parked.meta"
+  cp "$world/original.receipt" "$FM_STATE_OVERRIDE/.vessel-recovery.json"
+  rm "$FM_STATE_OVERRIDE/dirty.meta"
+  python3 "$ROOT/bin/fm-vessel.py" _worker-stopped --anchor "$FM_ANCHOR" --task-record "$FM_STATE_OVERRIDE/parked.meta" || fail 'unrelated task cleanup invalidated a valid stop proof'
+  pass 'stop evidence expires on identity, generation, terminal or publication changes but not unrelated cleanup'
+)
+
+disappearing_pane_can_finish_allstop() (
+  local mode=${1:-recorded} world="$TMP_ROOT/missing-during-stop-${1:-recorded}" terminal output pid
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  env -i FM_HOME="$FM_HOME" "$(command -v setsid)" /bin/sleep 60 & pid=$!
+  for _ in $(seq 1 50); do
+    terminal=$(python3 "$ROOT/bin/fm-tmux-worker.py" record "$pid" 2>/dev/null) && break
+    sleep .02
+  done
+  [ -n "$terminal" ] || fail 'fixture terminal did not start'
+  if [ "$mode" = recorded ]; then
+    printf 'tmux_worker_terminal=%s\n' "$terminal" >> "$FM_STATE_OVERRIDE/dirty.meta"
+  fi
+  touch "$world/refuse-stop"
+  if bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null 2>&1; then fail 'stop refusal was ignored'; fi
+  jq 'del(.panes["firstmate:fm-dirty"])' "$world/tmux.json" > "$world/next.json"
+  mv "$world/next.json" "$world/tmux.json"
+  if bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null 2>&1; then
+    kill "$pid"; fail 'a detached live terminal was mistaken for stopped'
+  fi
+  kill "$pid"; wait "$pid" 2>/dev/null || true
+  output=$(bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" 2>&1) || fail "proven terminal absence could not finish allstop: $output"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'reconciled stop could not resume'
+  [ "$(< "$world/launches")" = dirty ] || fail 'recovery did not restore the missing worker exactly once'
+  pass 'a pane lost during shutdown is reconciled using actual terminal absence, never its missing label'
+)
+
+disappearing_legacy_pane_can_finish_allstop() (
+  disappearing_pane_can_finish_allstop legacy
+)
+
+waiting_disposition_is_rechecked() (
+  local world="$TMP_ROOT/wait-cleared"
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  touch "$world/dirty-paused"
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  touch "$world/parked-wait-cleared"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'cleared waiting disposition blocked recovery'
+  [ "$(< "$world/launches")" = $'dirty\nparked' ] || fail 'a historical pause or completed wait permanently stranded a worker'
+  pass 'a declared pause is not validation custody, and waiting ownership is rechecked before recovery'
+)
+
+stale_deferred_receipt_cannot_target_a_new_worker() (
+  local world="$TMP_ROOT/reused-deferred" output
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  touch "$world/dirty-backlog-done"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null 2>&1 || fail 'initial deferral failed'
+  printf 'spawn_gen=a-new-incarnation\n' >> "$FM_STATE_OVERRIDE/dirty.meta"
+  output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" 2>&1) || fail 'stale deferral blocked the new worker'
+  assert_not_contains "$output" 'work saved in:' 'old receipt offered a restart/discard for a new worker'
+  jq -e '(.body.tasks.dirty.deferred // false) == false' "$FM_STATE_OVERRIDE/.vessel-recovery.json" >/dev/null || fail 'stale mutation authority was retained'
+  [ -f "$TREEHOUSE_ROOT/dirty/file" ] && [ ! -e "$world/launches" ] || fail 'stale deferral acted on the current worker'
+  pass 'completed recovery retires deferred actions when the task ID belongs to a new incarnation'
+)
+
+interactive_retry_uses_the_same_recovery_protocol() (
+  local world="$TMP_ROOT/retry-protocol" output
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  touch "$world/dirty-backlog-done"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null 2>&1 || fail 'initial deferral failed'
+  rm "$world/dirty-backlog-done"
+  touch "$world/session-end-only"
+  output=$(python3 - "$world/core/bin" "$FM_ANCHOR" <<'PY'
+import fcntl, io, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from fm_vessel_recovery import Recovery
+anchor = Path(sys.argv[2])
+record = json.loads((anchor / ".firstmate/flagship.json").read_text())
+with (anchor / ".firstmate/flagship.lock").open() as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    class Terminal(io.StringIO):
+        def write(self, text):
+            return len(text)
+    recovery = Recovery(anchor, record, lock.fileno())
+    recovery.settle_stopped(["dirty"], Terminal("r\nr\n"))
+PY
+  ) || fail "interactive retry failed: $output"
+  [ "$(< "$world/launches")" = dirty ] || fail 'interactive retry duplicated an unacknowledged replacement'
+  jq -e '.body.tasks.dirty.attention and (.body.tasks.dirty.acknowledged_tx == null)' "$FM_STATE_OVERRIDE/.vessel-recovery.json" >/dev/null || fail 'session-end alone was credited as processing recovered instructions'
+  rm "$world/session-end-only"
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'published-but-dead retry could not recover'
+  [ "$(< "$world/launches")" = $'dirty\ndirty' ] || fail 'the verified-dead worker was not retried exactly once'
+  pass 'interactive retry preserves publication and requires real turn evidence before reporting success'
+)
+
+harness_without_native_events_does_not_wait_forever() (
+  local world="$TMP_ROOT/no-native-writer" output
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  python3 - "$FM_STATE_OVERRIDE/dirty.meta" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace("harness=pi", "harness=muse"))
+PY
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" 2>&1) || fail 'runtime without native event support blocked recovery'
+  assert_contains "$output" 'does not expose native turn acknowledgement' 'recovery invented stronger acknowledgement than the runtime provides'
+  jq -e '.body.tasks.dirty.acknowledgement == "process"' "$FM_STATE_OVERRIDE/.vessel-recovery.json" >/dev/null || fail 'process-only evidence was not recorded honestly'
+  pass 'a runtime without a semantic writer uses confirmed process evidence rather than an impossible acknowledgement'
+)
+
+uncertain_worker_does_not_strand_others() (
+  local world="$TMP_ROOT/uncertain-worker" output
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  recovery_add_task "$world" later firstmate
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  touch "$world/ambiguous-before-publication"
+  output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) \
+    || fail "one uncertain worker stranded the rest of the vessel: $output"
+  [ -f "$world/primary" ] && [ "$(< "$world/launches")" = later ] || fail 'recovery did not isolate the uncertain worker'
+  jq -e '.body.phase == "complete" and .body.tasks.dirty.attention' "$FM_STATE_OVERRIDE/.vessel-recovery.json" >/dev/null || fail 'uncertainty was not retained'
+  assert_contains "$(< "$FM_STATE_OVERRIDE/.wake-queue")" 'dirty' 'primary was not told about the uncertain worker'
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'repeated recovery failed'
+  [ "$(< "$world/launches")" = later ] || fail 'retry duplicated an uncertain worker'
+  pass 'an uncertain worker stays untouched while unrelated workers and the primary recover'
+)
+
+completed_stop_proof_reaches_control() (
+  local world="$TMP_ROOT/stop-proof" output
+  local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
+  recovery_fixture "$world"
+  bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" >/dev/null || fail 'initial allstop failed'
+  bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" >/dev/null || fail 'initial aheadfull failed'
+  # Exercise the real control/spawn absence gate, not the lifecycle fixture.
+  output=$(bash -c '
+    . "$1/bin/fm-backend.sh"
+    . "$1/bin/fm-control-lib.sh"
+    fm_control_endpoint_absence_verdict tmux firstmate:fm-parked "$FM_STATE_OVERRIDE/parked.meta"
+  ' bash "$ROOT") || fail 'control absence gate failed'
+  [ "$output" = $'gone\t' ] || fail "completed allstop proof did not reach ordinary restart: $output"
+  pass 'completed allstop proof remains usable by ordinary control for a parked worker'
+)
+
 allstop_resume_replays_owned_work_once() (
   local world="$TMP_ROOT/fr" output receipt
   local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
@@ -1525,7 +1762,8 @@ launch_recovers_after_reboot() (
   touch "$world/fail-launch"
   if bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" > "$world/interrupted" 2>&1; then fail 'interrupted relaunch succeeded'; fi
   [ ! -e "$world/primary" ] || fail 'interrupted relaunch opened Pi'
-  assert_contains "$(< "$world/interrupted")" 'fixture interrupted after publishing' 'reboot recovery must reach relaunch despite a reused lock PID'
+  assert_grep 'control_relaunch_tx=' "$FM_STATE_OVERRIDE/dirty.meta" 'reboot recovery must publish despite a reused lock PID'
+  [ ! -e "$FM_STATE_OVERRIDE/.lock" ] || fail 'reboot recovery retained a primary PID from the old boot'
   output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) || fail "reboot launch did not finish recovery before opening Pi: $output"
   [ -f "$world/primary" ] && [ "$(< "$world/launches")" = dirty ] || fail 'reboot launch skipped the active worker or relaunched parked work'
   bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- true || fail 'repeat launch failed'
@@ -1765,7 +2003,7 @@ recovery_interrupt_after_publication() {
   bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" > "$world/stop" || fail 'initial allstop did not verify shutdown'
   touch "$world/fail-launch"
   if output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" 2>&1); then fail 'the lost launch acknowledgement fixture did not interrupt resume'; fi
-  assert_contains "$output" 'fixture interrupted after publishing the replacement' 'injected failure should come after publication'
+  assert_grep 'control_relaunch_tx=' "$FM_STATE_OVERRIDE/dirty.meta" 'injected crash should come after publication'
   [ "$(< "$world/launches")" = dirty ] || fail 'the first replacement was not published'
 }
 
@@ -1781,16 +2019,18 @@ dead_published_worker_can_resume_in_place() (
   recovery_fixture "$world"
   recovery_interrupt_after_publication "$world"
   recovery_set_dirty_pane_state "$world" ambiguous
-  if output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" 2>&1); then fail 'ambiguous replacement allowed retry'; fi
+  output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" 2>&1) || fail 'one ambiguous replacement blocked its supervisor'
+  jq -e '.body.tasks.dirty.attention' "$FM_STATE_OVERRIDE/.vessel-recovery.json" >/dev/null || fail 'uncertainty was not retained'
   assert_contains "$output" 'reads ambiguous' 'retry must require a positively stopped replacement'
   [ "$(< "$world/launches")" = dirty ] || fail 'ambiguous recovery duplicated the worker'
 
   recovery_set_dirty_pane_state "$world" dead
   touch "$world/ambiguous-before-publication"
-  if output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1); then fail 'an ambiguous failed retry allowed launch'; fi
+  output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) || fail 'an uncertain retry blocked the primary'
   assert_contains "$output" 'fixture interrupted before publishing the replacement' "resume did not retry the proven-dead worker: $output"
-  [ ! -e "$world/primary" ] && [ "$(< "$world/launches")" = dirty ] || fail 'an ambiguous failed retry was credited as a new launch'
-  [ ! -e "$FM_STATE_OVERRIDE/.wake-queue" ] || fail 'ambiguous worker was handed off as stopped'
+  [ -e "$world/primary" ] && [ "$(< "$world/launches")" = dirty ] || fail 'an ambiguous failed retry was credited as a new worker'
+  assert_contains "$(< "$FM_STATE_OVERRIDE/.wake-queue")" 'recovery needs reconciliation' 'the primary did not receive the uncertain recovery'
+  assert_no_grep 'left stopped' "$FM_STATE_OVERRIDE/.wake-queue" 'uncertainty was misreported as stopped'
   recovery_set_dirty_pane_state "$world" dead
   output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) \
     || fail "a proven-dead replacement blocked launch: $output"
@@ -1811,6 +2051,7 @@ replacement_now_waiting_stays_parked() (
   output=$(bash "$recovery_cli" aheadfull --anchor "$FM_ANCHOR" --if-pending -- touch "$world/primary" 2>&1) \
     || fail "a replacement with new validation ownership blocked launch: $output"
   [ -f "$world/primary" ] && [ "$(< "$world/launches")" = dirty ] || fail 'resume relaunched a worker now held by validation'
+  python3 "$ROOT/bin/fm-vessel.py" _worker-stopped --anchor "$FM_ANCHOR" --task-record "$FM_STATE_OVERRIDE/dirty.meta" || fail 'the stopped replacement retained a published transaction instead of usable stop evidence'
   pass 'a worker now awaiting validation stays parked on retry after its published replacement exits'
 )
 
@@ -1836,15 +2077,25 @@ completed_backlog_refusal_does_not_block_launch() (
 )
 
 interrupted_resume_can_allstop_again() (
-  local world="$TMP_ROOT/restop" output new_server rc=0
+  local world="$TMP_ROOT/restop" output new_server orphan terminal rc=0
   local recovery_server recovery_replacement recovery_pane recovery_socket recovery_cli
   recovery_fixture "$world"
   recovery_add_task "$world" later firstmate
   recovery_interrupt_after_publication "$world"
   recovery_set_dirty_pane_state "$world" dead
+  env -i "$(command -v setsid)" /bin/sleep 60 & orphan=$!
+  for _ in $(seq 1 50); do
+    terminal=$(python3 "$ROOT/bin/fm-tmux-worker.py" record "$orphan" 2>/dev/null) && break
+    sleep .02
+  done
+  [ -n "$terminal" ] || fail 'replacement terminal fixture did not start'
+  printf 'tmux_worker_terminal=%s\n' "$terminal" >> "$FM_STATE_OVERRIDE/dirty.meta"
   cp "$world/tmux.json" "$world/known.json"
   jq 'del(.panes["firstmate:fm-dirty"])' "$world/known.json" > "$world/tmux.json"
-  if output=$(bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" 2>&1); then fail 'allstop discarded proof for a missing published worker'; fi
+  if output=$(bash "$recovery_cli" allstop --anchor "$FM_ANCHOR" 2>&1); then
+    kill "$orphan"; fail 'allstop discarded proof for a missing published worker'
+  fi
+  kill "$orphan"; wait "$orphan" 2>/dev/null || true
   assert_contains "$output" 'no verified stop receipt' "a missing replacement does not prove its worker stopped: $output"
   [ -S "$recovery_socket" ] || fail 'unverified stop removed the server'
   mv "$world/known.json" "$world/tmux.json"
@@ -1869,4 +2120,4 @@ if [ -n "${FM_TEST_ONLY:-}" ]; then
   exit
 fi
 
-fm_test_run launch_recovers_after_reboot allstop_recovers_without_the_original_server completed_backlog_refusal_does_not_block_launch arrival_resumes_workers_with_no_tmux_socket_directory sailing_reuses_verified_allstop pushing_reuses_empty_allstop dead_published_worker_can_resume_in_place replacement_now_waiting_stays_parked interrupted_resume_can_allstop_again resume_recreates_recorded_tmux_sessions stopped_vessel_refuses_scout_promotion stopped_vessel_refuses_review_resume_without_writes stale_tmux_socket_does_not_block_recovery legacy_stop_without_evidence_refuses allstop_resume_replays_owned_work_once interrupted_allstop_retains_the_original_worker host_xdg_paths_are_preserved shell_startup_does_not_poison_sailing interrupted_copy_can_retry_without_cleanup legacy_cache_records_remain_usable interrupted_initialization_resumes projects_use_main_then_master_or_skip sailing_can_cancel_without_losing_work source_stop_refusal_can_cancel_before_registration cancellation_revokes_delayed_activation opening_offers_sailing_recovery opening_initializes_and_preserves_runtime_arguments opening_refusals_do_not_launch_or_adopt_state opening_sails_new_and_registered_vessels interactive_scuttling_requires_exact_confirmation named_vessels_are_independent vessel_names_and_layout_are_validated named_vessels_sail_independently vessel_project_failures_block_launch_and_can_retry vessel_projects_clone_origins_only_when_missing scuttling_waits_for_requested_primary_cleanup scuttling_requires_confirmation_and_preserves_outside_files scuttling_refuses_live_work_and_its_own_primary scuttling_a_cache_does_not_touch_other_harbors replaced_anchor_locks_are_rejected pushing_anchors_the_destination_without_reverse_ssh pushing_retries_copy_and_activation_failures pushing_lost_activation_ack_never_overwrites_active_work pushing_rejects_conflicts_and_its_own_primary pushing_unknown_work_refuses_without_killing_it sailing_stops_registered_work_without_discarding_state unavailable_sources_report_the_payload_reason source_stop_errors_preserve_the_refusal_reason unknown_source_work_blocks_copy_without_killing_it inactive_cache_is_not_an_authoritative_source harbor_names_are_lowercase_and_unique pending_arrival_never_exports_its_cache sailing_does_not_confuse_ssh_aliases_with_multiple_holders sailing_copies_and_redirects_origin sailing_follows_hints_and_syncs_inactive_cache failed_copy_can_retry_without_launching lost_origin_ack_does_not_activate_destination sailing_falls_back_when_last_known_is_unreachable sailing_never_adopts_an_unrelated_vessel sailing_refuses_conflicting_anchored_copies sailing_refuses_source_changes_before_copy core_environment_composes_forwarding_layers unanchored_launch_is_refused local_anchor_records_options_and_preserves_argv boarding_gate_never_repairs_metadata options_and_unregistered_work_are_preserved anchor_operations_use_one_regular_lock raising_anchor_prompts_without_moving_or_deleting_work sailing_confirms_remote_process_shutdown_before_copying stale_process_approvals_never_signal_a_new_identity
+fm_test_run incomplete_stop_cannot_admit_new_writers completed_retry_does_not_restore_obsolete_fleet_constraints original_server_adopts_its_recovery_window_after_a_crash stop_proof_is_bound_to_the_worker_generation disappearing_pane_can_finish_allstop disappearing_legacy_pane_can_finish_allstop waiting_disposition_is_rechecked stale_deferred_receipt_cannot_target_a_new_worker interactive_retry_uses_the_same_recovery_protocol harness_without_native_events_does_not_wait_forever uncertain_worker_does_not_strand_others completed_stop_proof_reaches_control launch_recovers_after_reboot allstop_recovers_without_the_original_server completed_backlog_refusal_does_not_block_launch arrival_resumes_workers_with_no_tmux_socket_directory sailing_reuses_verified_allstop pushing_reuses_empty_allstop dead_published_worker_can_resume_in_place replacement_now_waiting_stays_parked interrupted_resume_can_allstop_again resume_recreates_recorded_tmux_sessions stopped_vessel_refuses_scout_promotion stopped_vessel_refuses_review_resume_without_writes stale_tmux_socket_does_not_block_recovery legacy_stop_without_evidence_refuses allstop_resume_replays_owned_work_once interrupted_allstop_retains_the_original_worker host_xdg_paths_are_preserved shell_startup_does_not_poison_sailing interrupted_copy_can_retry_without_cleanup legacy_cache_records_remain_usable interrupted_initialization_resumes projects_use_main_then_master_or_skip sailing_can_cancel_without_losing_work source_stop_refusal_can_cancel_before_registration cancellation_revokes_delayed_activation opening_offers_sailing_recovery opening_initializes_and_preserves_runtime_arguments opening_refusals_do_not_launch_or_adopt_state opening_sails_new_and_registered_vessels interactive_scuttling_requires_exact_confirmation named_vessels_are_independent vessel_names_and_layout_are_validated named_vessels_sail_independently vessel_project_failures_block_launch_and_can_retry vessel_projects_clone_origins_only_when_missing scuttling_waits_for_requested_primary_cleanup scuttling_requires_confirmation_and_preserves_outside_files scuttling_refuses_live_work_and_its_own_primary scuttling_a_cache_does_not_touch_other_harbors replaced_anchor_locks_are_rejected pushing_anchors_the_destination_without_reverse_ssh pushing_retries_copy_and_activation_failures pushing_lost_activation_ack_never_overwrites_active_work pushing_rejects_conflicts_and_its_own_primary pushing_unknown_work_refuses_without_killing_it sailing_stops_registered_work_without_discarding_state unavailable_sources_report_the_payload_reason source_stop_errors_preserve_the_refusal_reason unknown_source_work_blocks_copy_without_killing_it inactive_cache_is_not_an_authoritative_source harbor_names_are_lowercase_and_unique pending_arrival_never_exports_its_cache sailing_does_not_confuse_ssh_aliases_with_multiple_holders sailing_copies_and_redirects_origin sailing_follows_hints_and_syncs_inactive_cache failed_copy_can_retry_without_launching lost_origin_ack_does_not_activate_destination sailing_falls_back_when_last_known_is_unreachable sailing_never_adopts_an_unrelated_vessel sailing_refuses_conflicting_anchored_copies sailing_refuses_source_changes_before_copy core_environment_composes_forwarding_layers unanchored_launch_is_refused local_anchor_records_options_and_preserves_argv boarding_gate_never_repairs_metadata options_and_unregistered_work_are_preserved anchor_operations_use_one_regular_lock raising_anchor_prompts_without_moving_or_deleting_work sailing_confirms_remote_process_shutdown_before_copying stale_process_approvals_never_signal_a_new_identity

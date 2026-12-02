@@ -720,7 +720,7 @@ test_disabled_relaunch_clears_prior_trace_context() {
   expect_code 0 "$rc" "disabled relaunch should succeed"$'\n'"$out"
   [ -z "$(meta_field "$dir" rl33 traceparent)" ] \
     || fail "disabled relaunch must remove the prior trace carrier from metadata"
-  grep -q '^unset TRACEPARENT; .*claude' "$dir/fake/literal" \
+  grep -Eq '(^|; )unset TRACEPARENT; .*claude' "$dir/fake/literal" \
     || fail "disabled relaunch must clear the pane carrier before replacement launch"
   ! grep -q '^export TRACEPARENT=' "$dir/fake/literal" \
     || fail "disabled relaunch must not export a replacement trace carrier"
@@ -2440,6 +2440,7 @@ SH
   pass "fm-control relaunch: a vanished watcher scratch file does not fail the child-record checkpoint"
 }
 
+# shellcheck disable=SC2030,SC2031 # Every fixture deliberately owns fresh subshell-local environment and process IDs.
 test_vessel_control_relaunch_preserves_both_locks() (
   [ "$(uname -s)" = Linux ] || exit 0
   local dir anchor vessel lock wt out rc=0 holder i id="vessel-rl-$$"
@@ -2805,6 +2806,7 @@ test_tmux_refuses_when_the_server_is_gone() {
   pass "tmux: a dead server on this socket refuses both verbs rather than proving absence"
 }
 
+# shellcheck disable=SC2030,SC2031 # Each invocation initializes its own environment and process IDs; none are inherited from another test.
 test_vessel_reclaims_a_missing_tmux_worker() (
   [ "$(uname -s)" = Linux ] || exit 0
   local dir anchor vessel id="vessel-tmux-$$" wt out rc=0 old child new unrelated holder terminal audit
@@ -2825,9 +2827,9 @@ test_vessel_reclaims_a_missing_tmux_worker() (
   export TREEHOUSE_ROOT="$vessel/worktrees" NM_HOME="$vessel/no-mistakes"
   export TMUX_TMPDIR="$vessel/tmux" LAVISH_AXI_STATE_DIR="$vessel/lavish-axi" PI_CODING_AGENT_SESSION_DIR="$vessel/pi/sessions"
 
-  python3 -c 'import os, subprocess, sys, time; os.setsid(); child = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(90)"]); open(sys.argv[1], "w").write(str(child.pid)); time.sleep(90)' "$dir/fake/child-pid" & old=$!
-  /bin/sleep 90 & unrelated=$!
-  python3 -c 'import os, sys, time; os.setsid(); open(sys.argv[1], "w").write(str(os.getpid())); time.sleep(90)' "$dir/fake/pane-pid" & new=$!
+  env -i "$(command -v python3)" -c 'import os, subprocess, sys, time; os.setsid(); child = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(90)"]); open(sys.argv[1], "w").write(str(child.pid)); time.sleep(90)' "$dir/fake/child-pid" & old=$!
+  env -i /bin/sleep 90 & unrelated=$!
+  env -i "$(command -v python3)" -c 'import os, sys, time; os.setsid(); open(sys.argv[1], "w").write(str(os.getpid())); time.sleep(90)' "$dir/fake/pane-pid" & new=$!
   trap 'child=$(< "$dir/fake/child-pid"); kill "$old" "$new" "$unrelated" ${child:+"$child"} 2>/dev/null || true; wait "$old" "$new" "$unrelated" 2>/dev/null || true; fm_test_remove_tree "/tmp/fm-$id"' EXIT
   for _ in $(seq 1 100); do
     [ -s "$dir/fake/child-pid" ] && [ -s "$dir/fake/pane-pid" ] && break
@@ -2836,7 +2838,7 @@ test_vessel_reclaims_a_missing_tmux_worker() (
   [ -s "$dir/fake/child-pid" ] && [ -s "$dir/fake/pane-pid" ] || fail 'isolated fixture terminal did not start'
   child=$(< "$dir/fake/child-pid")
   printf 'pr=https://example.invalid/pull/4538\nbranch=task-%s\n' "$id" >> "$dir/home/state/$id.meta"
-  if [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 0 ]; then
+  if [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 0 ] && [ "${FM_TEST_RECOVERY_RECEIPT:-0}" -eq 0 ]; then
     printf 'tmux_worker_terminal=%s:%s:%s:%s\n' "$(< /proc/sys/kernel/random/boot_id)" "$(stat -Lc %i /proc/self/ns/pid)" "$old" "$(awk '{print $22}' "/proc/$old/stat")" >> "$dir/home/state/$id.meta"
   fi
   printf 'preserve local edits\n' > "$wt/dirty.txt"
@@ -2847,12 +2849,30 @@ test_vessel_reclaims_a_missing_tmux_worker() (
   out=$(run_control "$dir" "$id" relaunch --note 'Continue from the existing work.') || rc=$?
   expect_code 1 "$rc" "a missing pane must not hide a live worker"
   assert_absent "$dir/fake/created-windows" 'refusal created a duplicate window'
-  if [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 1 ]; then
+  if [ "${FM_TEST_RECOVERY_RECEIPT:-0}" -eq 1 ]; then
+    kill "$old"
+    kill -KILL "$child"
+    wait "$old" 2>/dev/null || true
+    # Produce the proof through allstop/aheadfull, then use ordinary control and spawn.
+    printf '#!/bin/sh\nprintf "daemon not running\\n"\n' > "$dir/fakebin/no-mistakes"
+    chmod +x "$dir/fakebin/no-mistakes"
+    touch "$vessel/state/$id.review-park"
+    out=$(PATH="$dir/fakebin:$PATH" bash "$ROOT/bin/fm-anchor.sh" allstop --anchor "$anchor" 2>&1) || fail "allstop could not checkpoint the legacy worker: $out"
+    out=$(PATH="$dir/fakebin:$PATH" bash "$ROOT/bin/fm-anchor.sh" aheadfull --anchor "$anchor" 2>&1) || fail "aheadfull could not finish: $out"
+    rm "$vessel/state/$id.review-park"
+    recovery=()
+  elif [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 1 ] || [ "${FM_TEST_RECOVERY_SCOPE:-0}" -eq 1 ]; then
     out=$(run_control "$dir" "$id" relaunch --confirm-stopped other --stop-evidence 'Wrong task.' --note 'Do not replace.') && fail 'wrong task confirmation allowed recovery'
     assert_absent "$dir/fake/created-windows" 'wrong task confirmation started a replacement'
     kill "$old"
     kill -KILL "$child"
     wait "$old" 2>/dev/null || true
+    if [ "${FM_TEST_RECOVERY_SCOPE:-0}" -eq 1 ]; then
+      # Simulate a preserved record from an inaccessible prior PID namespace.
+      cp "$dir/home/state/$id.meta" "$dir/scoped.meta"
+      awk -F= '/^tmux_worker_terminal=/ {split($2, p, ":"); $0=$1 "=" p[1] ":1:" p[3] ":" p[4]} {print}' "$dir/scoped.meta" > "$dir/home/state/$id.meta"
+      out=$(run_control "$dir" "$id" relaunch --note 'Do not guess across a process namespace.') && fail 'unverified process scope allowed ordinary relaunch'
+    fi
     recovery=(--confirm-stopped "$id" --stop-evidence "Verified original terminal and child $child stopped.")
   elif [ "${FM_TEST_RECOVERY_EMERGENCY:-0}" -eq 1 ]; then
     assert_contains "$out" "original terminal session $old still has a live process" 'refusal did not identify the old terminal'
@@ -2899,7 +2919,7 @@ test_vessel_reclaims_a_missing_tmux_worker() (
     done
   fi
   rc=0
-  if [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 1 ]; then
+  if [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 1 ] || [ "${FM_TEST_RECOVERY_SCOPE:-0}" -eq 1 ]; then
     # Exercise the task lock without the supervision host's additional lease serialization.
     touch "$vessel/config/supervision-host-off"
     unset PI_CODING_AGENT FM_SUPERVISION_ACTOR
@@ -2930,7 +2950,7 @@ test_vessel_reclaims_a_missing_tmux_worker() (
   kill -0 "$unrelated" 2>/dev/null || fail 'recovery signaled an unrelated process'
   [ "$(meta_field "$dir" "$id" branch)" = "task-$id" ] || fail 'recovery changed the branch'
   [ "$(meta_field "$dir" "$id" pr)" = 'https://example.invalid/pull/4538' ] || fail 'recovery lost the attached PR'
-  if [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 1 ]; then
+  if [ "${FM_TEST_RECOVERY_LEGACY:-0}" -eq 1 ] || [ "${FM_TEST_RECOVERY_SCOPE:-0}" -eq 1 ]; then
     assert_grep "Verified original terminal and child $child stopped." "$dir/home/state/$id.control-recovery.jsonl" 'operator evidence was not audited'
     out=$(run_control "$dir" "$id" relaunch "${recovery[@]}" --note 'Do not reuse old confirmation.') && fail 'stale confirmation allowed another launch'
   elif [ "${FM_TEST_RECOVERY_EMERGENCY:-0}" -eq 1 ]; then
@@ -2945,6 +2965,14 @@ test_vessel_reclaims_a_missing_tmux_worker() (
   out=$(run_control "$dir" "$id" relaunch --note 'Use the same local copy.') || fail "ordinary relaunch after recovery failed: $out"
   [ "$(< "$dir/fake/created-windows")" = "fm-$id" ] || fail 'repeating relaunch created a second window'
   pass "vessel tmux: ${recovery[0]:-verified absence} recovers the original task without duplicating its worker"
+)
+
+test_vessel_scope_change_has_an_audited_recovery_path() (
+  FM_TEST_RECOVERY_SCOPE=1 test_vessel_reclaims_a_missing_tmux_worker
+)
+
+test_vessel_completed_stop_reaches_real_relaunch() (
+  FM_TEST_RECOVERY_RECEIPT=1 test_vessel_reclaims_a_missing_tmux_worker
 )
 
 test_vessel_emergency_relaunch_stops_only_its_worker() (
@@ -3602,6 +3630,8 @@ test_spawn_relaunch_refuses_contradicting_flags
 test_spawn_relaunch_refuses_an_unrecorded_task
 test_spawn_relaunch_refuses_a_pane_outside_the_worktree
 test_vessel_reclaims_a_missing_tmux_worker
+test_vessel_completed_stop_reaches_real_relaunch
+test_vessel_scope_change_has_an_audited_recovery_path
 test_vessel_emergency_relaunch_stops_only_its_worker
 test_vessel_emergency_relaunch_retries_after_the_leader_stops
 test_vessel_relaunch_accepts_an_audited_legacy_confirmation

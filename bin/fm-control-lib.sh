@@ -404,16 +404,31 @@ fm_control_tmux_worker_gone() {  # <recorded terminal session>
   python3 "$(dirname "${BASH_SOURCE[0]}")/fm-tmux-worker.py" gone "$1"
 }
 
+fm_control_tmux_attestation_allowed() {  # <meta>; never override a locally inspectable terminal
+  local terminal
+  terminal=$(fm_meta_get "$1" tmux_worker_terminal)
+  [ -n "$terminal" ] || return 0
+  [ "$(python3 "$(dirname "${BASH_SOURCE[0]}")/fm-tmux-worker.py" scope "$terminal")" = changed ]
+}
+
+fm_control_vessel_worker_stopped() {  # <meta>; receipt owner validates vessel, task and generation
+  [ -n "${FM_ANCHOR:-}" ] && [ -n "${1:-}" ] || return 1
+  python3 "$(dirname "${BASH_SOURCE[0]}")/fm-vessel.py" _worker-stopped \
+    --anchor "$FM_ANCHOR" --vessel "${FM_VESSEL:-flagship}" --task-record "$1" >/dev/null 2>&1
+}
+
 fm_control_agent_state() {  # <backend> <target> <meta>
   local raw terminal current
   raw=$(fm_backend_agent_state "$1" "$2") || return 1
-  if [ "$1" = tmux ] && [ -n "${FM_ANCHOR:-}" ] && [ -z "${FM_VESSEL_RELAUNCH_TX:-}" ] &&
+  if [ "$1" = tmux ] && [ -n "${FM_ANCHOR:-}" ] &&
     [[ "$raw" = alive || "$raw" = dead ]]; then
     terminal=$(fm_meta_get "$3" tmux_worker_terminal)
     if [ -n "$terminal" ]; then
       current=$(fm_control_tmux_worker_record "$2" 2>/dev/null) || current=
       if [[ "$current" != "$terminal" && "${current%:*}" != "$terminal" ]] &&
-        { [ "$raw" != dead ] || [ -z "$current" ] || ! fm_control_tmux_worker_gone "$terminal" >/dev/null 2>&1; }; then
+        { [ "$raw" != dead ] ||
+          { ! fm_control_vessel_worker_stopped "$3" &&
+            { [ -z "$current" ] || ! fm_control_tmux_worker_gone "$terminal" >/dev/null 2>&1; }; }; }; then
         printf 'ambiguous'
         return 0
       fi
@@ -479,8 +494,9 @@ fm_control_absence_recheck_applies() {  # <backend> <raw-state>
 #     on the verified server, while an unreachable server reads `unreadable`.
 #     The proof re-reads the thread, but exit and relaunch refuse before it:
 #     V2 has no session stop and a thread cannot host a replacement.
-#   Vessel tmux requires the original worker's Linux terminal session to be
-#     gone in the recorded boot/namespace. A window name alone proves nothing.
+#   Vessel tmux accepts generation-bound stop proof from the vessel receipt
+#     owner, or proves the original terminal gone in its recorded boot/namespace.
+#     A window name alone proves nothing; live/unknown current endpoints still refuse.
 #
 # Both control-plane callers share this one implementation so the proof cannot
 # drift into two answers for the same endpoint.
@@ -492,7 +508,9 @@ fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta]
     tmux)
       local terminal reason
       terminal=$(fm_meta_get "$meta" tmux_worker_terminal)
-      if [ -z "${FM_ANCHOR:-}" ] || [ -z "$terminal" ]; then
+      if fm_control_vessel_worker_stopped "$meta"; then
+        printf 'gone\t'
+      elif [ -z "${FM_ANCHOR:-}" ] || [ -z "$terminal" ]; then
         printf 'unproven\ttmux has no recorded terminal identity for this worker; a missing window does not prove the worker stopped'
         if [ -n "${FM_ANCHOR:-}" ]; then
           printf '; after an operator verifies the exact worker stopped, use --confirm-stopped %s --stop-evidence with relaunch' "${target##*:fm-}"
