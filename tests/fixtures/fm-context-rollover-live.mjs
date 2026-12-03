@@ -12,12 +12,13 @@ const source = fileURLToPath(new URL("../../.pi/extensions/", import.meta.url));
 const lab = mkdtempSync(join(tmpdir(), "fm-context-rollover-"));
 const pause = () => new Promise((done) => setTimeout(done, 35));
 try {
-  for (const mode of ["safe", "blocked", "below", "worker", "secondmate", "threshold", "vessel", "vessel-foreign-dir"]) {
+  for (const mode of ["safe", "blocked", "below", "worker", "secondmate", "threshold", "vessel", "vessel-shared-dir", "vessel-foreign-dir"]) {
     const repo = join(lab, mode, "repo");
     const anchor = join(lab, mode, "anchor");
     const vessel = mode.startsWith("vessel");
     const home = vessel ? join(anchor, ".firstmate/flagship") : repo;
     const rollsOver = mode === "safe" || mode === "vessel";
+    const sessionDir = { vessel: "pi/primary", "vessel-foreign-dir": "state/branch-session" }[mode];
     const agent = join(lab, mode, "agent");
     const extensions = join(repo, ".pi/extensions");
     const trace = join(lab, mode, "trace");
@@ -70,7 +71,7 @@ export default function(pi) {
 `);
     const child = spawn(process.env.PROBE_PI || "pi", ["--mode", "rpc", "--offline", "--no-mcp", "--no-context-files", "--no-skills",
       "--no-prompt-templates", "--no-extensions", "-e", resolve(repo, "probe.ts"), "--model", "rollover-test/probe", "--thinking", "off",
-      ...(mode === "vessel-foreign-dir" ? ["--session-dir", join(home, "state/branch-session")] : [])], {
+      ...(sessionDir ? ["--session-dir", join(home, sessionDir)] : [])], {
       cwd: repo, stdio: ["pipe", "pipe", "pipe"],
       env: { PATH: process.env.PATH, HOME: repo, TERM: "dumb", PI_OFFLINE: "1", DISABLE_AUTOUPDATER: "1",
         PI_CODING_AGENT_DIR: agent, FM_HOME: home, PROBE_MODE: mode, PROBE_TRACE: trace,
@@ -116,6 +117,7 @@ export default function(pi) {
         worker: ["startup", "request"],
         secondmate: ["startup", "request"],
         vessel: ["startup", "request", "request", "request", "new"],
+        "vessel-shared-dir": ["startup", "request"],
         "vessel-foreign-dir": ["startup", "request"],
       }[mode]);
       if (rollsOver) assert.notEqual(final.sessionId, initial.sessionId);

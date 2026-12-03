@@ -204,7 +204,7 @@ The cap applies to secondmates loading the same extension, but does not affect w
 ## Pi primary context rollover
 
 The trusted Firstmate project extension for the main Linux Pi or Pi-signed session blocks automatic compaction, including overflow retries; manual `/compact` is unchanged.
-This includes an [anchored vessel](vessels.md) whose Pi session runs from the Firstmate install directory with the vessel's separate home and session storage.
+This includes an [anchored vessel](vessels.md) whose Pi session runs from the Firstmate install directory with `--session-dir` set to `pi/primary` under the vessel home, not the shared `pi/sessions` default.
 When a request finishes at or above 60% of the active model's context window, the session runs the Firstmate `stow` skill before opening a new session.
 Only a complete, reset-safe stow receipt can authorize the replacement; an unresolved stow or an overflow keeps the original transcript available.
 Rollover changes the main conversation, not the worker endpoints, task branches, or their supervision records.

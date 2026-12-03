@@ -1,7 +1,7 @@
 // Only the main Firstmate conversation rolls over; workers keep their sessions.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -94,18 +94,15 @@ export default function (pi: ExtensionAPI): void {
   if (process.platform !== "linux" || env.FM_TASK_ID || env.FM_TASK_INBOX || env.FM_SUPERVISION_ACTOR ||
       existsSync(join(home, ".fm-secondmate-home"))) return;
 
-  // A vessel runs Pi from the install directory but puts both operational state
-  // and Pi sessions under the home selected by fm-anchor.sh.
+  // The vessel launcher passes --session-dir for the primary. The inherited
+  // PI_CODING_AGENT_SESSION_DIR is the shared default, not the primary path.
   let vesselSessionDir: string | undefined;
   if (resolve(home) !== root) {
     const anchor = env.FM_ANCHOR;
     const name = env.FM_VESSEL || "flagship";
-    const sessionDir = env.PI_CODING_AGENT_SESSION_DIR;
     if (!anchor || !isAbsolute(anchor) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) ||
-        resolve(home) !== resolve(anchor, ".firstmate", name) || !sessionDir || !isAbsolute(sessionDir)) return;
-    const localDir = relative(home, sessionDir);
-    if (localDir === ".." || localDir.startsWith(`..${sep}`) || isAbsolute(localDir)) return;
-    vesselSessionDir = sessionDir;
+        resolve(home) !== resolve(anchor, ".firstmate", name)) return;
+    vesselSessionDir = join(home, "pi/primary");
   }
   const options = {
     root, home, state: env.FM_STATE_OVERRIDE || join(home, "state"), vesselSessionDir,
