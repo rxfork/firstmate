@@ -2,7 +2,7 @@
 name: bearings
 description: >-
   Generate a "pick up where I left off" fleet digest.
-  Use when the captain invokes /bearings (plain, file, or lavish) or asks for a bearings report, morning brief, status report, catch-up, "where did I leave off", or "what's in the works".
+  Use when the captain invokes /bearings (plain, file, or lavish), asks for a fleet status or catch-up report, or asks which workers are running.
   Also use on a contributions check wake, when filing work linked to an upstream issue, and on a procevent lavish wake whose source id is the bearings board's.
 user-invocable: true
 metadata:
@@ -38,7 +38,10 @@ For a contribution wake or linked-issue filing, go directly to Contribution foll
    Run `snapshot=$(bin/fm-bearings-snapshot.sh --json)` at invocation time and read that compact output.
    It is the single bounded, deterministic fleet-state source for Bearings.
    Use the current home's loaded captain preferences when composing the report.
-   Disclose coverage gaps rather than inferring an empty fleet.
+   Use `workers` for process inventory and `in_flight` for task progress; an alive worker may be waiting, finished, or have unverified activity.
+   For a worker-inventory question, answer from that inventory without imposing the four-section report format.
+   Account for every enumerated worker, including held work, and reveal omitted worker rows through the snapshot's expansion before claiming a complete list.
+   Disclose missing or stale home inventories as a limit on that list; unknown activity does not negate independently verified process liveness.
    Treat `ready_outcomes` as candidates, including before PR registration, and verify the current PR before presenting a PR-backed decision.
    That targeted verification is not fleet discovery; use the snapshot for the inventory rather than a second reader, status tails, project probes, or the visible conversation.
    The command's header and `--help` output own its exact fields, bounds, opt-ins, and output contract.
@@ -152,16 +155,18 @@ Every `/bearings` chat response renders EXACTLY these four sections, in THIS ord
 
 1. **Captain's Call** - ONLY unsuppressed items that need the captain's own action now: a decision to make, a PR to approve or merge, a credential or login to provide, or a blocker only the captain can clear.
    Deferred or aged holds follow the presentation safety rule above instead.
-   Include `contributions.captain` rows in this section, deduplicating any row already represented by its live captain hold or merge call.
-   Show the other contribution actors only as counts beside the checked/known coverage, and disclose `captain_omitted`, `unmeasured_homes`, stale verdicts and checks with no verdict when nonzero.
+   Turn each `contributions.captain` candidate into a concrete, verified ask naming the affected work, the choice or approval needed, and its consequence; deduplicate its live hold or merge call.
+   Routine contribution checks, fleet follow-ups, maintainer waits, and missing agent verdicts are internal bookkeeping, not captain decisions.
+   Keep those counters out of the normal digest; put a substantive work item under Underway or Charted Next when it matters, naming its next action and owner.
    Empty-state: "Nothing needs your action right now" is allowed only when `contributions.proven_clear` is true and the existing decision set is empty.
-   When the section is empty but coverage is incomplete, say that no decision is recorded and give the checked/known count; a missing coverage field is also unverified.
+   Otherwise say "No decision is ready to bring forward"; disclose a material verification gap under Charted Next with the affected work and what FM must check, rather than asking the captain to interpret coverage totals.
 2. **Recently Landed** - the bounded current recent-completions baseline: merged PRs, completed scouts, and finished local-only merges across the main fleet and every registered secondmate home.
    Empty-state: "No recent completions are in the current baseline."
-3. **Underway** - live work progressing on its own, one line of current state per direct report.
-   Empty-state: "Nothing is underway."
-4. **Charted Next** - queued or gated work waiting on the fleet or a date, deferred or aged captain-hold safety gates, plus action-free fleet-integrity warnings.
-   Empty-state: "Nothing is queued."
+3. **Underway** - start with a short worker inventory summary that separates observed running processes from verified active work, then describe each progressing task.
+   When none is progressing, say "No work is verified as actively progressing" while retaining the running-worker count and any uncertainty.
+4. **Charted Next** - waiting workers and queued or gated work, deferred or aged captain-hold safety gates, plus action-free fleet-integrity warnings.
+   Name what each waiting task needs next and who owns that action; an alive but unverified worker needs FM reconciliation, not an unsupported claim that it stopped.
+   Empty-state: "Nothing is queued or waiting."
 
 Rules that keep the contract unambiguous:
 
@@ -169,6 +174,9 @@ Rules that keep the contract unambiguous:
 - Every chat digest and file-mode report is a complete current snapshot, never a delta against a prior report.
 - Recently Landed always renders the bounded current baseline, even when the same completions appeared in an earlier report.
 - A captain hold appears in exactly one decision bucket: an unsuppressed live hold is in Captain's Call, while a blocked, dated, or aged hold is in Charted Next; `--all-decisions` moves the latter into Captain's Call and removes its gate.
+- Account for the worker inventory across the sections, including held workers and finished tasks whose processes remain open.
+  Group tasks only when they share a disposition and name the grouped work; an aggregate count alone is not the task report.
+  A finished worker is not proof of a landed change; describe unresolved delivery or cleanup under Charted Next until the relevant completion evidence is verified.
 - Underway independently reports active work, so an actively worked captain-held task may appear there plus its one decision bucket.
 - A secondmate home can contribute to more than one section at once. Each active child is an Underway row regardless of the home-level `bearings_state`, while that same home's live captain hold is Captain's Call and its queued or external holds stay Charted Next. Do not hide active children because the home also has an open captain hold.
 - The strict boundary keeps action-free items OUT of Captain's Call: a working or validating task, a queued item blocked on another task or a date, landed work, a completed scout's report pointer, a declared `paused:` external wait, and a bare recorded PR with no merge-ready signal each belong to one of the other three sections, never Captain's Call.

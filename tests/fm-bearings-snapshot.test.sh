@@ -3539,7 +3539,149 @@ EOF
   pass "Bearings preserves a keyed decision alongside independent activity but omits resolved and deferred decisions"
 }
 
+test_worker_inventory_is_independent_of_activity_and_bounds() {
+  local home fakebin id json expanded
+  home=$(make_home worker-inventory)
+  fakebin=$(make_fakebin "$home")
+  cat > "$fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *fm-missing*) echo "can't find window" >&2; exit 1 ;;
+esac
+case "${1:-}" in
+  display-message)
+    case "$*" in *pane_current_command*) printf 'pi\n' ;; *) printf '%%1\n' ;; esac ;;
+  list-windows) printf 'fm-active\nfm-finished\nfm-held\nfm-idle\nfm-unverified\n' ;;
+  capture-pane) printf '> \n' ;;
+esac
+SH
+  printf '## In flight\n' > "$home/data/backlog.md"
+  for id in active finished held idle missing remote unverified; do
+    mkdir -p "$home/projects/$id"
+    fm_write_meta "$home/state/$id.meta" "window=firstmate:fm-$id" \
+      "worktree=$home/projects/$id" "project=example" "kind=scout" "mode=scout" "harness=claude"
+    printf -- '- [ ] %s - The %s task (repo: example) (kind: scout)' "$id" "$id" >> "$home/data/backlog.md"
+    if [ "$id" = held ]; then printf ' (hold: upstream release) (hold-kind: external)' >> "$home/data/backlog.md"; fi
+    printf '\n' >> "$home/data/backlog.md"
+    case "$id" in
+      active) record_claude_state "$home/state" "$id" busy ;;
+      unverified|remote) ;;
+      *) record_claude_state "$home/state" "$id" idle ;;
+    esac
+  done
+  printf 'remote_host=elsewhere\n' >> "$home/state/remote.meta"
+  printf 'paused: old pause before the new turn\n' > "$home/state/active.status"
+  printf 'done: report ready\n' > "$home/state/finished.status"
+  printf 'paused: waiting on the upstream release\n' > "$home/state/held.status"
+  printf 'paused: waiting for feedback\n' > "$home/state/idle.status"
+  json=$(run "$home" "$fakebin" --json --fields endpoints) || fail 'worker fixture snapshot failed'
+  printf '%s' "$json" | jq -e '
+    ([.endpoints[] | select(.agent == "alive")] | length) == 5
+      and (.in_flight | any(.id == "active" and .activity == "active"))
+      and (.in_flight | any(.id == "finished" and .activity == "finished"))
+      and (.in_flight | any(.id == "idle" and .activity == "waiting"))
+      and (.in_flight | any(.id == "unverified" and .activity == "unknown"))
+      and (.in_flight | all(.id != "held"))
+  ' >/dev/null || fail "fixture did not separate process liveness, activity and held work: $json"
+  printf '%s' "$json" | jq -e '
+    .workers.total == 7 and .workers.runtime == {alive:5,dead:0,absent:1,unknown:1}
+      and .workers.activity == {active:1,waiting:2,ready:0,finished:1,unknown:3}
+      and .workers.omitted == 0 and .workers.complete == true
+      and (.workers.records | any(.id == "held" and .runtime == "alive" and .activity == "waiting"))
+      and (.workers.records | any(.id == "unverified" and .runtime == "alive" and .activity == "unknown"))
+      and (.workers.records | any(.id == "remote" and .runtime == "unknown"))
+      and (.workers.records | all(.name == ("The " + .id + " task")))
+      and (.coverage_gaps | any(.id == "unverified" and .runtime == "alive"))
+  ' >/dev/null || fail "default Bearings lost running workers behind task activity: $json"
+  record_claude_state "$home/state" active idle
+  json=$(run "$home" "$fakebin" --json)
+  printf '%s' "$json" | jq -e '
+    .workers.runtime.alive == 5 and .workers.activity.active == 0
+      and (.in_flight | all(.activity != "active"))
+  ' >/dev/null || fail 'no active work was confused with no running workers'
+  json=$(FM_BEARINGS_IN_FLIGHT=2 run "$home" "$fakebin" --json)
+  expanded=$(FM_BEARINGS_IN_FLIGHT=2 run "$home" "$fakebin" --json --all-in-flight)
+  printf '%s' "$json" | jq -e '
+    .workers.total == 7 and .workers.runtime.alive == 5 and .workers.omitted == 5
+      and (.workers.records | length) == 2
+      and (.omitted | any(.surface == "workers showing 2 of 7" and .reveal == "--all-in-flight"))
+  ' >/dev/null || fail 'worker counts were computed after the presentation bound or omitted rows went undisclosed'
+  printf '%s' "$expanded" | jq -e '.workers.omitted == 0 and (.workers.records | length) == 7' >/dev/null \
+    || fail 'expanding the inventory did not reveal held and inactive workers'
+  pass 'Bearings distinguishes running processes from activity and accounts for held and bounded workers'
+}
+
+test_worker_inventory_includes_nonprogressing_secondmate_children() {
+  local home mate fakebin id json
+  home=$(make_home worker-children)
+  mate="$TMP_ROOT/worker-children-home"
+  make_valid_secondmate_home crew "$mate"
+  append_secondmate_registry "$home" crew "$mate"
+  fakebin=$(make_fakebin "$home")
+  mv "$fakebin/tmux" "$fakebin/tmux-base"
+  cat > "$fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *pane_current_command*) printf 'pi\n'; exit 0 ;; esac
+exec "$(dirname "$0")/tmux-base" "$@"
+SH
+  chmod +x "$fakebin/tmux"
+  printf '## In flight\n' > "$mate/data/backlog.md"
+  for id in waiting finished; do
+    mkdir -p "$mate/projects/$id"
+    fm_write_meta "$mate/state/$id.meta" "window=firstmate:fm-$id" \
+      "worktree=$mate/projects/$id" "project=example" "kind=scout" "mode=scout" "harness=claude"
+    printf -- '- [ ] %s - Child %s (repo: example) (kind: scout)\n' "$id" "$id" >> "$mate/data/backlog.md"
+    record_claude_state "$mate/state" "$id" idle
+  done
+  printf 'paused: waiting on the vendor\n' > "$mate/state/waiting.status"
+  printf 'done: report ready\n' > "$mate/state/finished.status"
+  json=$(run "$home" "$fakebin" --json)
+  printf '%s' "$json" | jq -e '
+    .in_flight == [] and .workers.total == 2 and .workers.runtime.alive == 2
+      and .workers.activity.waiting == 1 and .workers.activity.finished == 1
+      and (.workers.records | any(.id == "crew/waiting" and .name == "Child waiting"
+        and .runtime == "alive" and .doing == "waiting on the vendor"))
+      and (.workers.records | any(.id == "crew/finished" and .name == "Child finished"))
+  ' >/dev/null || fail "secondmate home summaries hid nonprogressing live children: $json"
+  json=$(FM_SNAPSHOT_SECONDMATE_CHILDREN=1 run "$home" "$fakebin" --json --all-in-flight)
+  printf '%s' "$json" | jq -e '
+    .workers.total == 1 and .workers.unobserved == 1 and .workers.complete == false
+      and (.omitted | any(.surface == "secondmate worker endpoints omitted by snapshot bound: 1"))
+  ' >/dev/null || fail 'a child-ledger bound falsely certified a complete worker inventory'
+  pass 'Bearings inventories waiting and finished secondmate children and discloses underlying ledger bounds'
+}
+
+test_cached_and_legacy_worker_inventory_keeps_uncertainty() {
+  local home remote fakebin json
+  home=$(make_home worker-cache)
+  make_remote_ledger_fleet "$home" 1
+  remote="$TMP_ROOT/remote-ledger-home-1"
+  jq '.endpoints = [{id:"legacy",state:"paused",source:"status-log",
+      endpoint:{exists:true,agent_alive:"alive"}}] | .counts.endpoints = 1' \
+    "$remote/state/home-summary.json" > "$remote/state/next.json"
+  mv "$remote/state/next.json" "$remote/state/home-summary.json"
+  fakebin=$(make_remote_ledger_ssh "$home")
+  json=$(run_remote_ledger_bearings "$home" "$fakebin" 1000)
+  printf '%s' "$json" | jq -e '
+    .workers.runtime.alive == 1
+      and (.workers.records | any(.id == "ledger-1/legacy" and .name == "legacy"
+        and .runtime == "alive" and .activity == "unknown"))
+  ' >/dev/null || fail "legacy home summaries lost endpoint proof or invented semantic activity: $json"
+  rm "$remote/state/home-summary.json"
+  json=$(run_remote_ledger_bearings "$home" "$fakebin" 1005)
+  printf '%s' "$json" | jq -e '
+    .workers.runtime.alive == 0 and .workers.runtime.unknown == 2
+      and .workers.complete == false and .workers.unavailable_homes == ["ledger-1"]
+      and (.workers.records | any(.id == "ledger-1/legacy" and .runtime == "unknown"
+        and .activity == "unknown" and .freshness == "cached"))
+  ' >/dev/null || fail "cached home state was presented as current process liveness: $json"
+  pass 'legacy ledger fields remain compatible and cached observations cannot prove current worker liveness'
+}
+
 fm_test_run \
+  test_worker_inventory_is_independent_of_activity_and_bounds \
+  test_worker_inventory_includes_nonprogressing_secondmate_children \
+  test_cached_and_legacy_worker_inventory_keeps_uncertainty \
   test_live_keyed_decision_survives_independent_activity \
   test_full_captain_questions_survive_local_and_secondmate_projection \
   test_supplied_secondmate_questions_and_legacy_optional_fields \

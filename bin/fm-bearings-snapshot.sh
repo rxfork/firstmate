@@ -26,6 +26,13 @@
 # Contributions project cached coverage and required actors from fm-contributions.sh;
 # only captain rows are exposed, with counts for the other actors and unmeasured homes. It never infers
 # decisions from report or visual-review prose or reimplements snapshot semantics.
+# workers inventories every captured direct-report endpoint and reported secondmate
+# child, independently of task activity, held-work filters, or section bounds.
+# Its runtime/activity counts cover all enumerated rows; records share the in-flight
+# bound and --all-in-flight expansion. omitted counts presentation truncation,
+# unobserved counts child endpoints omitted by home ledgers, and unavailable_homes
+# names missing/stale home inventories. complete certifies inventory coverage, not
+# process liveness or progress. Cached home observations never prove current liveness.
 # Underway (in_flight) projects every main live worker plus every active child
 # from every readable secondmate ledger, independently of that home's
 # bearings_state. Each row's name is the durable task title when nonblank and
@@ -83,7 +90,7 @@
 #   --json           the same projected model as JSON (machine/debug; parity form)
 #   --include-prs    ALSO do live GitHub open-PR discovery + checks
 #   --fields <list>  opt in to dropped surfaces: bodies,paths,actions,endpoints,gate-text
-#   --all-in-flight  include every in-flight task
+#   --all-in-flight  include every in-flight task and enumerated worker
 #   --all-decisions  include every open decision and captain hold in the bounded snapshot
 #   --all-secondmates include every aggregated secondmate record
 #   --all-landed     include every landed record from every home (default: bounded)
@@ -150,7 +157,9 @@ Default collection performs bounded concurrent remote-ledger reads for registere
 remote homes under one shared snapshot budget and may refresh the parent-side cache.
 --include-prs additionally performs repository-wide live GitHub discovery.
 
-Default fields: schema, home, generated, prs, in_flight{id,kind,state,repo,name,doing},
+Default fields: schema, home, generated, prs, in_flight{id,kind,state,runtime,repo,name,doing},
+  workers{scope,total,runtime,activity,records,omitted,unobserved,unavailable_homes,complete},
+  workers.records{id,owner,kind,name,repo,runtime,activity,state,source,doing,freshness},
   secondmates{id,state,doing,provenance,freshness,age_seconds,contradiction,reason},
   secondmate_reconcile{id,spawn_gen,host,kind,ids},
   decisions_open{id,key,verb,summary,question,owner}, landed{id,what,artifact,owner},
@@ -522,12 +531,31 @@ MODEL=$(printf '%s' "$SNAP" | jq \
                       else .provenance.selected end),freshness:.freshness.status,
           age_seconds:.freshness.age_seconds,contradiction:(.contradiction // false),
           reason:(.current.reason // "-")} ]) as $secondmates_all
+  | def runtime_status:
+      (.status // (if .exists == false then "absent" else .agent_alive end)) as $status
+      | if (["alive","dead","absent"] | index($status)) != null then $status else "unknown" end;
+    ([ .tasks[]
+       | {id,owner:"(main)",kind,
+          name:((.backlog.title // "") as $name
+            | (if ($name | test("[^[:space:]]")) then $name else .id end) | trunc(70)),
+          repo:(.backlog.repo // .project // null),runtime:(.endpoint | runtime_status),activity,
+          state:.current_state.state,source:.current_state.source,
+          doing:((.current_state.detail // "") | trunc(90)),freshness:"fresh"} ]
+     + [ $secondmate_views[] as $m | $m.endpoints[]?
+         | {id:($m.id + "/" + .id),owner:$m.id,kind:(.kind // null),
+            name:((.name // .id) | trunc(70)),repo:(.repo // null),
+            runtime:(if $m.freshness.status == "fresh" then (.endpoint | runtime_status) else "unknown" end),
+            activity:(if $m.freshness.status == "fresh" then (.activity // "unknown") else "unknown" end),
+            state,source,doing:((.doing // .state // "") | trunc(90)),freshness:$m.freshness.status} ]) as $workers_all
+  | ([$secondmate_views[] | .omitted[]? | select(.surface == "endpoints") | .count] | add // 0) as $workers_unobserved
+  | ([ $secondmate_views[] | select(.provenance.selected != "structured-home" or .freshness.status != "fresh") | .id ]
+      + [if .secondmate_current.registry.available == false then "(registry)" else empty end]) as $worker_homes_unavailable
   | ([ .tasks[]
        | select(.kind != "secondmate")
        | select(.backlog.current_role != "program")
        | select(.backlog.current_role != "held" or .current_state.state == "working")
        | {id, kind,
-        state: .current_state.state, activity, source:.current_state.source,
+        state: .current_state.state, activity, runtime:(.endpoint | runtime_status), source:.current_state.source,
         deferred:(.backlog | projected_deferred_hold),
         repo:(.backlog.repo // .project // null),
         name:((.backlog.title // "") as $name
@@ -540,6 +568,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
          | {id:($m.id + "/" + .id),
             kind:(.kind // "secondmate"),
             state:(.state // "working"),activity:(.activity // null),source:(.source // null),deferred:false,
+            runtime:(.id as $id | [$m.endpoints[]? | select(.id == $id) | .endpoint | runtime_status] | .[0] // "unknown"
+              | if $m.freshness.status == "fresh" then . else "unknown" end),
             repo:(.repo // null),
             name:((.name // "") as $name
                   | (if (($name | type) == "string" and ($name | test("[^[:space:]]")))
@@ -690,6 +720,17 @@ MODEL=$(printf '%s' "$SNAP" | jq \
            missing_verdicts:([$measured[].missing_verdicts] | add // 0),
            captain_omitted:([$measured[].captain_omitted] | add // 0),
            captain:[$measured[] as $h | $h.captain[]? | . + {owner:$h.owner}]}),
+      workers:{scope:"main direct reports and reported secondmate children",
+        total:($workers_all | length),
+        runtime:({alive:0,dead:0,absent:0,unknown:0} + ($workers_all | group_by(.runtime) | map({key:.[0].runtime,value:length}) | from_entries)),
+        activity:({active:0,waiting:0,ready:0,finished:0,unknown:0} + ($workers_all | group_by(.activity) | map({key:.[0].activity,value:length}) | from_entries)),
+        records:(if $all_in_flight == 1 then $workers_all else $workers_all[:$in_flight_n] end),
+        omitted:(if $all_in_flight == 1 then 0 else ([0,($workers_all | length) - $in_flight_n] | max) end),
+        unobserved:$workers_unobserved,unavailable_homes:$worker_homes_unavailable,
+        complete:($workers_unobserved == 0 and ($worker_homes_unavailable | length) == 0
+          and $snap.main_inventory.valid != false and ($snap.secondmate_current.truncated // 0) == 0
+          and $snap.secondmate_current.registry.input_truncated != true
+          and $snap.secondmate_current.registry.records_truncated != true)},
       in_flight: (if $all_in_flight == 1 then $in_flight_all else $in_flight_all[:$in_flight_n] end),
       secondmates: (if $all_secondmates == 1 then $secondmates_all else $secondmates_all[:$secondmates_n] end),
       secondmate_reconcile: [ (.secondmate_current.records // [])[]
@@ -706,7 +747,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
       ready_outcomes: (if $all_recorded_prs == 1 then $ready_all else $ready_all[:$recorded_prs_n] end),
       recorded_prs: (if $all_recorded_prs == 1 then $recorded_prs_all else $recorded_prs_all[:$recorded_prs_n] end),
       coverage_gaps: ([ $snap.tasks[] | select(.kind != "secondmate" and .activity == "unknown")
-                          | {id,reason:"current worker activity could not be verified"} ]
+                          | {id,runtime:(.endpoint | runtime_status),
+                             reason:(.current_state.detail // "current worker activity could not be verified")} ]
         + [ $secondmates_all[] | select(.state == "unknown" or .freshness != "fresh")
             | {id,reason:(if .freshness == "cached" then "current home state could not be refreshed" else .reason end)} ])
     }
@@ -734,6 +776,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
         ((($snap.main_inventory.unstructured_current_count // 0)) as $n
          | if $n > 0 then {surface:("main unstructured current backlog row(s): \($n)"), reveal:"inspect main data/backlog.md In flight and Queued free-form rows"} else empty end),
         (if ($ready_all | length) > $recorded_prs_n and $all_recorded_prs == 0 then {surface:"ready outcomes capped",reveal:"--all-recorded-prs"} else empty end),
+        (if $all_in_flight == 0 and ($workers_all | length) > $in_flight_n then {surface:("workers showing \($in_flight_n) of \($workers_all | length)"), reveal:"--all-in-flight"} else empty end),
+        (if $workers_unobserved > 0 then {surface:("secondmate worker endpoints omitted by snapshot bound: \($workers_unobserved)"), reveal:"raise FM_SNAPSHOT_SECONDMATE_CHILDREN"} else empty end),
         (if $all_in_flight == 0 and ($in_flight_all | length) > $in_flight_n then {surface:("in_flight showing \($in_flight_n) of \($in_flight_all | length)"), reveal:"--all-in-flight"} else empty end),
         (($snap.secondmate_current.records // [])[] as $m
          | ([($m.omitted // [])[] | select(.surface == "active_children") | .count] | add // 0) as $n

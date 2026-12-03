@@ -1169,7 +1169,13 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
              + (map(select(.captain_actionable == true)) | newest_filed_first))
           | .[:$queued_n]),
         landed:(if $landed_n == 0 then $landed_all else $landed_all[:$landed_n] end),
-        endpoints:([$tasks[] | {id,state:.current_state.state,source:.current_state.source,
+        endpoints:([$tasks[] | . as $task
+          | ([$backlog.records[] | select(.id == $task.id)] | .[0]) as $work
+          | {id,kind,activity,state:.current_state.state,source:.current_state.source,
+          name:(($work.title // "") as $name
+            | (if ($name | test("[^[:space:]]")) then $name else .id end) | trunc(70)),
+          repo:(($work.repo // .project // null) | if . == null then null else trunc(120) end),
+          doing:((.current_state.detail // "") | trunc(90)),
           endpoint:(.endpoint + {target:((.endpoint.target // null) | if . == null then null else trunc(240) end)})}][:$child_n]),
         counts:{
           active_children:($active_all | length),
