@@ -46,15 +46,37 @@
 # deletion, not files that may share hardlinks with outside repositories.
 set -eu
 fail() { printf 'fm-anchor: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'Usage: fm-anchor.sh init --anchor DIRECTORY [--vessel NAME] --agent NAME\n       fm-anchor.sh check --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh run --anchor DIRECTORY [--vessel NAME] -- COMMAND [ARG...]\n       fm-anchor.sh open --anchor DIRECTORY [--vessel NAME] --agent NAME -- COMMAND [ARG...]\n       fm-anchor.sh sail --anchor DIRECTORY [--vessel NAME] [--from HARBOR | --to HARBOR | --cancel]\n       fm-anchor.sh allstop --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh aheadfull --anchor DIRECTORY [--vessel NAME] [--if-pending -- COMMAND [ARG...]]\n       fm-anchor.sh status --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh scuttle --anchor DIRECTORY [--vessel NAME] (--confirm | --interactive)\nAll operations accept --vessel NAME (default flagship). list --anchor DIRECTORY [--vessel NAME] prints registered names without SSH or writes.\nVessels live at .firstmate/NAME with sibling NAME.json and NAME.lock.\nSailing requires identical physical anchor paths and SSH/rsync; unconfirmed source stops prevent copying.\nRun --to from a separate terminal and keep the source online until destination acknowledgement.\nSail --cancel revokes an inactive destination before reopening the source; unavailable or active destinations refuse.\nInterrupted initialization resumes on open or init. Host XDG paths are unchanged.\nOpen prompts to initialize or sail before running the supplied command.\nAllstop is also available as fm-raise-anchor.sh; terminal escalation offers SIGTERM [Y/n], then SIGKILL [y/N].\nNoninteractive stopping refuses remaining processes without assuming consent.\nScuttle irreversibly discards all local vessel work and history; --confirm or typed --interactive confirmation is required.\n'; }
+usage() {
+  if [ "${1:-}" != --help ]; then
+    local syntax
+    case "${mode:-}" in
+      init) syntax='init --anchor DIRECTORY [--vessel NAME] --agent NAME' ;;
+      check|allstop|status|list) syntax="$mode --anchor DIRECTORY [--vessel NAME]" ;;
+      run) syntax='run --anchor DIRECTORY [--vessel NAME] -- COMMAND [ARG...]' ;;
+      open) syntax='open --anchor DIRECTORY [--vessel NAME] --agent NAME -- COMMAND [ARG...]' ;;
+      sail) syntax='sail --anchor DIRECTORY [--vessel NAME] [--from HARBOR | --to HARBOR | --cancel]' ;;
+      aheadfull) syntax='aheadfull --anchor DIRECTORY [--vessel NAME] [--if-pending -- COMMAND [ARG...]]' ;;
+      scuttle) syntax='scuttle --anchor DIRECTORY [--vessel NAME] (--confirm | --interactive)' ;;
+      *) syntax='COMMAND --anchor DIRECTORY [OPTIONS]'
+         printf 'Commands: init, check, run, open, sail, allstop, aheadfull, status, list, scuttle\n' ;;
+    esac
+    printf 'Usage: fm-anchor.sh %s\n' "$syntax"
+    return
+  fi
+  printf 'Usage: fm-anchor.sh init --anchor DIRECTORY [--vessel NAME] --agent NAME\n       fm-anchor.sh check --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh run --anchor DIRECTORY [--vessel NAME] -- COMMAND [ARG...]\n       fm-anchor.sh open --anchor DIRECTORY [--vessel NAME] --agent NAME -- COMMAND [ARG...]\n       fm-anchor.sh sail --anchor DIRECTORY [--vessel NAME] [--from HARBOR | --to HARBOR | --cancel]\n       fm-anchor.sh allstop --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh aheadfull --anchor DIRECTORY [--vessel NAME] [--if-pending -- COMMAND [ARG...]]\n       fm-anchor.sh status --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh scuttle --anchor DIRECTORY [--vessel NAME] (--confirm | --interactive)\nAll operations accept --vessel NAME (default flagship). list --anchor DIRECTORY [--vessel NAME] prints registered names without SSH or writes.\nVessels live at .firstmate/NAME with sibling NAME.json and NAME.lock.\nSailing requires identical physical anchor paths and SSH/rsync; unconfirmed source stops prevent copying.\nRun --to from a separate terminal and keep the source online until destination acknowledgement.\nSail --cancel revokes an inactive destination before reopening the source; unavailable or active destinations refuse.\nInterrupted initialization resumes on open or init. Host XDG paths are unchanged.\nOpen prompts to initialize or sail before running the supplied command.\nAllstop is also available as fm-raise-anchor.sh; terminal escalation offers SIGTERM [Y/n], then SIGKILL [y/N].\nNoninteractive stopping refuses remaining processes without assuming consent.\nScuttle irreversibly discards all local vessel work and history; --confirm or typed --interactive confirmation is required.\n'; }
 case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
+  -h|--help) usage --help; exit 0 ;;
   _peer)
     exec python3 "$(dirname "${BASH_SOURCE[0]}")/fm-vessel.py" "$@"
     ;;
 esac
+mode=${1:-}
+case "$mode" in
+  init|check|run|open|sail|allstop|aheadfull|status|list|scuttle) ;;
+  *) usage >&2; exit 2 ;;
+esac
 [ "$#" -ge 3 ] || { usage >&2; exit 2; }
-mode=$1; shift
+shift
 [ "$1" = --anchor ] || { usage >&2; exit 2; }
 anchor=$(CDPATH='' cd -P -- "$2" && pwd -P) || fail 'anchor must be an existing directory'
 shift 2
