@@ -45,7 +45,13 @@ export function registerRollover(pi: ExtensionAPI, primary: (ctx: ExtensionConte
 
   pi.on("message_start", (event, ctx) => {
     if (!primary(ctx)) return;
-    if (event.message.role === "user" || event.message.role === "custom") certified = false;
+    if (certified && (event.message.role === "user" || event.message.role === "custom")) {
+      // Finish the new work, then stow it before requesting another reset.
+      certified = false;
+      stowing = false;
+      replacement = undefined;
+      warned = false;
+    }
   });
 
   pi.registerCommand(command, {

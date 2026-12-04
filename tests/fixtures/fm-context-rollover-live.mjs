@@ -12,12 +12,12 @@ const source = fileURLToPath(new URL("../../.pi/extensions/", import.meta.url));
 const lab = mkdtempSync(join(tmpdir(), "fm-context-rollover-"));
 const pause = () => new Promise((done) => setTimeout(done, 35));
 try {
-  for (const mode of ["safe", "blocked", "below", "worker", "secondmate", "threshold", "vessel", "vessel-shared-dir", "vessel-foreign-dir"]) {
+  for (const mode of ["safe", "interrupted", "blocked", "below", "worker", "secondmate", "threshold", "vessel", "vessel-shared-dir", "vessel-foreign-dir"]) {
     const repo = join(lab, mode, "repo");
     const anchor = join(lab, mode, "anchor");
     const vessel = mode.startsWith("vessel");
     const home = vessel ? join(anchor, ".firstmate/flagship") : repo;
-    const rollsOver = mode === "safe" || mode === "vessel";
+    const rollsOver = ["safe", "vessel", "interrupted"].includes(mode);
     const sessionDir = { vessel: "pi/primary", "vessel-foreign-dir": "state/branch-session" }[mode];
     const agent = join(lab, mode, "agent");
     const extensions = join(repo, ".pi/extensions");
@@ -38,7 +38,7 @@ import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@e
 import installRollover from "./.pi/extensions/fm-primary-context-rollover.ts";
 export default function(pi) {
   const mode = process.env.PROBE_MODE;
-  const rollsOver = mode === "safe" || mode === "vessel";
+  const rollsOver = ["safe", "vessel", "interrupted"].includes(mode);
   const log = (s) => appendFileSync(process.env.PROBE_TRACE, s + "\\n");
   // Override only the measured ratio, so Pi still exercises its real settle,
   // tool, command, and session-switch lifecycle without a huge transcript.
@@ -58,7 +58,19 @@ export default function(pi) {
     tokenSize: { min: 1, max: 1 } });
   faux.setResponses([fauxAssistantMessage([fauxText("Original request finished")]),
     ...(rollsOver ? [fauxAssistantMessage([fauxToolCall("fm_stow_reset_safe", { resetSafe: true })], { stopReason: "toolUse" })] : []),
-    fauxAssistantMessage([fauxText(rollsOver ? "Stow finished and safe" : "Stow unresolved")])]);
+    fauxAssistantMessage([fauxText(rollsOver ? "Stow finished and safe" : "Stow unresolved")]),
+    ...(mode === "interrupted" ? [fauxAssistantMessage([fauxText("Worker update handled")]),
+      fauxAssistantMessage([fauxToolCall("fm_stow_reset_safe", { resetSafe: true })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxText("Updated stow finished and safe")])] : [])]);
+  pi.on("message_end", (event) => {
+    if (mode === "interrupted" && event.message.role === "assistant" &&
+        event.message.content.some((part) => part.text === "Stow finished and safe")) {
+      void pi.sendUserMessage("Worker status changed", { deliverAs: "followUp" });
+    }
+  });
+  pi.on("message_start", ({ message }) => {
+    if (mode === "interrupted" && message.customType === "fm-context-stow") log("stow");
+  });
   pi.registerProvider("rollover-test", { baseUrl: "http://127.0.0.1/unused", apiKey: "synthetic",
     api: faux.api, models: faux.models, streamSimple: (...args) => { log("request"); return faux.streamSimple(...args); } });
   pi.on("session_start", (event) => {
@@ -112,6 +124,7 @@ export default function(pi) {
       const final = await rpc("get_state");
       if (mode !== "threshold") assert.deepEqual(readTrace(), {
         safe: ["startup", "request", "request", "request", "new"],
+        interrupted: ["startup", "request", "stow", "request", "request", "request", "stow", "request", "request", "new"],
         blocked: ["startup", "request", "request"],
         below: ["startup", "request"],
         worker: ["startup", "request"],
