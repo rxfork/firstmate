@@ -2544,6 +2544,7 @@ RAW_LAUNCH=0
 # validation teardown uses, so a malformed, ambiguous, or foreign record
 # refuses here exactly as it refuses there.
 RELAUNCH_PRIOR_HARNESS=
+HELM_PRIOR=
 # 1 when the recorded endpoint is authoritatively gone and this relaunch must
 # create a fresh one for the task rather than adopt its recorded address.
 RELAUNCH_REBIND=0
@@ -2568,6 +2569,10 @@ if [ "$RELAUNCH" -eq 1 ]; then
     echo "error: --relaunch refused after locking: $FM_BACKLOG_TRANSITION_ERROR" >&2
     exit 1
   }
+  HELM_PRIOR=$(fm_meta_get "$RELAUNCH_META" helm_gen)
+  if [ -n "$HELM_PRIOR" ]; then
+    python3 "$SCRIPT_DIR/fm_helm.py" guard "$STATE" "$ID" "$HELM_PRIOR" || exit 1
+  fi
   fm_backend_validate_task_endpoint "$RELAUNCH_META" "$ID" || exit 1
   BACKEND=$FM_BACKEND_VALIDATED_BACKEND
   RELAUNCH_TARGET=$FM_BACKEND_VALIDATED_TARGET
@@ -7586,6 +7591,18 @@ META_WINDOW=$T
 [ "$BACKEND" = orca ] && META_WINDOW=$W
 [ "$BACKEND" = t3code ] && META_WINDOW=$W
 SPAWN_GEN="s$(date +%s).${BASHPID:-$$}.$RANDOM"
+HELM_DIR=
+if [ -n "${FM_ANCHOR:-}" ] && [ "$BACKEND" = tmux ] && [ "$RAW_LAUNCH" = 0 ] &&
+  [[ "$KIND" = ship || "$KIND" = scout ]] && [[ "$HARNESS" = pi || "$HARNESS" = pi-signed ]] &&
+  [ "$TASK_TMP" = "$STATE_REAL/$ID.task-tmp" ]; then
+  HELM_DIR="$TASK_TMP/helm.$SPAWN_GEN"
+  (umask 077; mkdir -- "$HELM_DIR" "$HELM_DIR/local") || exit 1
+  if [ -n "$HELM_PRIOR" ] && [ -f "$TASK_TMP/helm.$HELM_PRIOR/pending" ]; then
+    cp -- "$TASK_TMP/helm.$HELM_PRIOR/pending" "$HELM_DIR/resume" || exit 1
+  elif [ -n "$HELM_PRIOR" ] && [ ! -f "$TASK_TMP/helm.$HELM_PRIOR/owner" ] && [ -f "$TASK_TMP/helm.$HELM_PRIOR/resume" ]; then
+    cp -- "$TASK_TMP/helm.$HELM_PRIOR/resume" "$HELM_DIR/resume" || exit 1
+  fi
+fi
 if [ -n "$VESSEL_ALLOCATION" ]; then
   spawn_record_vessel_allocation handed-off "$WT" || exit 1
 fi
@@ -7625,7 +7642,7 @@ fi
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
-      split("window tmux_worker_terminal endpoint_task_id worktree project harness hermes_profile hermes_home kind mode yolo branch tasktmp base_branch upstream_consent closes forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
+      split("window tmux_worker_terminal endpoint_task_id worktree project harness hermes_profile hermes_home kind mode yolo branch tasktmp base_branch upstream_consent closes forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen helm_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
       for (i in keys) owned[keys[i]] = 1
     }
     !($1 in owned)
@@ -7673,6 +7690,7 @@ preserve_relaunch_meta() {
   [ "$HARNESS" != hermes ] || { echo "hermes_profile=$HERMES_PROFILE"; echo "hermes_home=$HERMES_PROFILE_HOME"; }
   [ -z "${BUSY_GEN:-}" ] || echo "busy_gen=$BUSY_GEN"
   echo "spawn_gen=$SPAWN_GEN"
+  [ -z "$HELM_DIR" ] || echo "helm_gen=$SPAWN_GEN"
   # Default-off writes no traceparent= line.
   # backend= is written only for a non-default (non-tmux) backend, so the
   # default path's meta stays byte-identical (absent backend= means tmux;
@@ -7892,7 +7910,14 @@ LAUNCH=${LAUNCH//__OMPEXT__/$sq_ompext}
 LAUNCH=${LAUNCH//__OMPWORKERCFG__/$sq_ompcfg}
 LAUNCH=${LAUNCH//__OPINPUT__/$sq_opinput}
 case "$HARNESS" in
-pi | pi-signed) LAUNCH=${LAUNCH//__PIBIN__/"$(shell_quote "$PI_BIN")"} ;;
+pi | pi-signed)
+  pi_command=$(shell_quote "$PI_BIN")
+  if [ -n "$HELM_DIR" ]; then
+    helm_role="__FM_HELM_ROLE_${SPAWN_GEN}__"
+    pi_command="python3 $(shell_quote "$SCRIPT_DIR/fm_helm.py") writer $helm_role $(shell_quote "$HELM_DIR") $pi_command"
+  fi
+  LAUNCH=${LAUNCH//__PIBIN__/"$pi_command"}
+  ;;
 cursor) LAUNCH=${LAUNCH//__CURSORBIN__/"$(shell_quote "$CURSOR_BIN")"} ;;
 gemini) LAUNCH=${LAUNCH//__GEMINISETTINGS__/"$(shell_quote "$STATE_REAL/$ID.gemini-settings.json")"} ;;
 omp)
@@ -8088,7 +8113,9 @@ LAUNCH_DIR="/tmp/fm-$ID+$LAUNCH_HOME_TOKEN"
 # sourced launch file before the worker runs, preserving the interactive pane
 # and its visible error for inspection.
 if [ "$GIT_HOOKS_INSTALLED" = 1 ]; then
-  GIT_CONFIG_ENV_FILE=$(shell_quote "$LAUNCH_DIR/git-config.$SPAWN_GEN.sh")
+  git_env_dir=$LAUNCH_DIR
+  [ -z "$HELM_DIR" ] || git_env_dir="$HELM_DIR/local"
+  GIT_CONFIG_ENV_FILE=$(shell_quote "$git_env_dir/git-config.$SPAWN_GEN.sh")
   LAUNCH="$(shell_quote "$FM_ROOT/bin/fm-git-strip-ai-trailers.sh") env-file $(shell_quote "$GIT_HOOKS_DIR") $GIT_CONFIG_ENV_FILE && . $GIT_CONFIG_ENV_FILE || return 1 2>/dev/null || exit 1; $LAUNCH"
 fi
 # Every agent this fleet launches - crewmate, scout, and secondmate, on a fresh
@@ -8134,9 +8161,11 @@ else
       ;;
   esac
 fi
-LAUNCH="$(shell_quote "$FM_ROOT/bin/fm-osc7501.sh") arm --task $(shell_quote "$ID") --harness $(shell_quote "$HARNESS") --backend $(shell_quote "$BACKEND") --kind $(shell_quote "$KIND") --state $(shell_quote "$STATE_REAL") --config $(shell_quote "$CONFIG") --target $(shell_quote "$T") --agent-bin $(shell_quote "$OSC7501_AGENT_BIN") >/dev/null || true
+OSC_SKIP=
+[ -z "$HELM_DIR" ] || OSC_SKIP="[ $helm_role = helm ] || "
+LAUNCH="${OSC_SKIP}$(shell_quote "$FM_ROOT/bin/fm-osc7501.sh") arm --task $(shell_quote "$ID") --harness $(shell_quote "$HARNESS") --backend $(shell_quote "$BACKEND") --kind $(shell_quote "$KIND") --state $(shell_quote "$STATE_REAL") --config $(shell_quote "$CONFIG") --target $(shell_quote "$T") --agent-bin $(shell_quote "$OSC7501_AGENT_BIN") >/dev/null || true
 $LAUNCH
-$(shell_quote "$FM_ROOT/bin/fm-osc7501.sh") disarm --state $(shell_quote "$STATE_REAL") >/dev/null 2>/dev/null || true"
+${OSC_SKIP}$(shell_quote "$FM_ROOT/bin/fm-osc7501.sh") disarm --state $(shell_quote "$STATE_REAL") >/dev/null 2>/dev/null || true"
 if [ "$LAVISH_AXI_HOST_CONFIG_PRESENT" = 1 ]; then
   LAUNCH="export LAVISH_AXI_HOST=$(shell_quote "$LAVISH_AXI_HOST"); $LAUNCH"
 fi
@@ -8356,6 +8385,10 @@ else
       echo "error: task launch directory $LAUNCH_DIR already exists and is not a private directory owned by this user; refusing to stage the launch command there; inspect and remove it, then retry" >&2
       exit 1
     fi
+  fi
+  if [ -n "$HELM_DIR" ]; then
+    (umask 077; printf 'export FM_TASK_ID=%s GOTMPDIR=%s\n%s\n' "$(shell_quote "$ID")" "$(shell_quote "$TASK_TMP/gotmp")" "${LAUNCH//$helm_role/helm}" > "$HELM_DIR/local/launch.sh") || exit 1
+    LAUNCH=${LAUNCH//$helm_role/managed}
   fi
   LAUNCH_FILE="$LAUNCH_DIR/launch.$SPAWN_GEN.sh"
   LAUNCH_STAGE="$LAUNCH_DIR/.launch.$SPAWN_GEN.tmp"

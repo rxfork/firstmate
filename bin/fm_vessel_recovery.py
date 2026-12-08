@@ -564,6 +564,10 @@ class Recovery:
             return
         meta = self.metadata(task)
         self.check_task(task, entry, meta)
+        if meta.get("helm_gen"):
+            from fm_helm import stop_helm
+
+            stop_helm(self.state, task, meta)
         if entry["pane"] is None:
             terminal = self.worker_terminal(meta)
             if (

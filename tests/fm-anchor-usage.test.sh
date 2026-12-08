@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Usage errors stay concise and specific; explicit help retains the details.
 set -eu
+# shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 usage_is_scoped() {
   local output rc command
-  for command in init check run open sail allstop aheadfull status list scuttle; do
+  for command in init check run open sail allstop aheadfull helm status list scuttle; do
     rc=0
     output=$(bash "$ROOT/bin/fm-anchor.sh" "$command" 2>&1) || rc=$?
     [ "$rc" -eq 2 ] || fail "$command: expected usage exit status"
@@ -26,6 +27,8 @@ usage_is_scoped() {
   for command in -h --help; do
     output=$(bash "$ROOT/bin/fm-anchor.sh" "$command") || fail 'help failed'
     [[ "$output" = *'Sailing requires'* ]] || fail 'explicit help lost details'
+    [[ "$output" = *'helm --anchor DIRECTORY'* ]] || fail 'explicit help lost Helm syntax'
+    [[ "$output" = *'/yield returns the session'* ]] || fail 'explicit help lost Helm details'
   done
   pass 'usage errors are command-specific; explicit help includes details'
 }

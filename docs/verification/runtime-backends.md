@@ -43,6 +43,8 @@ The test used an isolated install and exercised `open`, conditional recovery (no
 It verified one cleanup request across retries, history retention, and process isolation; it did not exercise interactive shutdown hooks because PTY allocation was unavailable.
 
 These results are not live SSH transfer, interactive Pi/Nono or actual tmux-pane verification and do not certify every possible writer.
+On 2026-12-08, `bash tests/fm-pi-helm-live.test.sh` passed with real Pi 1.8.0 and tmux (`ok - helm crash, interrupted yield, and allstop/aheadfull preserve one steerable Pi session`, `FM_TEST_COMPLETE`, exit 0).
+The test calls `bin/fm-anchor.sh` with a disposable home and seeded Pi history.
 [Vessels](../vessels.md) owns the supported source-stopping scope and its limits.
 
 ## Polytoken worker lifecycle

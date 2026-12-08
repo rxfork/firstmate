@@ -1569,6 +1569,16 @@ fi
 # the classifier-backed backends (tmux, herdr, rex, and t3code) - and every death-class
 # verdict reports unknown rather than trusting a possibly-stale status log as
 # the current state.
+if [ -d "$STATE/$ID.task-tmp" ]; then
+  # shellcheck source=bin/fm-helm-lib.sh
+  . "$SCRIPT_DIR/fm-helm-lib.sh"
+  if helm_dir=$(fm_helm_directory "$STATE" "$ID") && [ -f "$helm_dir/pending" ]; then
+    if flock -n "$STATE/$ID.task-tmp/helm-writer.lock" true; then
+      emit paused helm "Helm writer has exited; use fm-anchor.sh aheadfull to recover the worker"
+    fi
+    emit paused helm "captain is at the helm; wait for /yield"
+  fi
+fi
 [ -n "$BACKEND_TARGET" ] || emit unknown none "no backend target recorded"
 if ! pane_readable "$BACKEND_TARGET"; then
   # A failed probe is not itself evidence the pane is gone: the herdr CLI can

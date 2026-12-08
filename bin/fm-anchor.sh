@@ -7,6 +7,7 @@
 #        fm-anchor.sh sail --anchor DIRECTORY [--vessel NAME] [--from HARBOR | --to HARBOR | --cancel]
 #        fm-anchor.sh allstop --anchor DIRECTORY [--vessel NAME]
 #        fm-anchor.sh aheadfull --anchor DIRECTORY [--vessel NAME] [--if-pending -- COMMAND [ARG...]]
+#        fm-anchor.sh helm --anchor DIRECTORY [--vessel NAME] (list | take TASK GENERATION)
 #        fm-anchor.sh status --anchor DIRECTORY [--vessel NAME]
 #        fm-anchor.sh scuttle --anchor DIRECTORY [--vessel NAME] (--confirm | --interactive)
 # open prompts to initialize or sail an unregistered vessel, otherwise follows
@@ -56,14 +57,15 @@ usage() {
       open) syntax='open --anchor DIRECTORY [--vessel NAME] --agent NAME -- COMMAND [ARG...]' ;;
       sail) syntax='sail --anchor DIRECTORY [--vessel NAME] [--from HARBOR | --to HARBOR | --cancel]' ;;
       aheadfull) syntax='aheadfull --anchor DIRECTORY [--vessel NAME] [--if-pending -- COMMAND [ARG...]]' ;;
+      helm) syntax='helm --anchor DIRECTORY [--vessel NAME] (list | take TASK GENERATION)' ;;
       scuttle) syntax='scuttle --anchor DIRECTORY [--vessel NAME] (--confirm | --interactive)' ;;
       *) syntax='COMMAND --anchor DIRECTORY [OPTIONS]'
-         printf 'Commands: init, check, run, open, sail, allstop, aheadfull, status, list, scuttle\n' ;;
+         printf 'Commands: init, check, run, open, sail, allstop, aheadfull, helm, status, list, scuttle\n' ;;
     esac
     printf 'Usage: fm-anchor.sh %s\n' "$syntax"
     return
   fi
-  printf 'Usage: fm-anchor.sh init --anchor DIRECTORY [--vessel NAME] --agent NAME\n       fm-anchor.sh check --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh run --anchor DIRECTORY [--vessel NAME] -- COMMAND [ARG...]\n       fm-anchor.sh open --anchor DIRECTORY [--vessel NAME] --agent NAME -- COMMAND [ARG...]\n       fm-anchor.sh sail --anchor DIRECTORY [--vessel NAME] [--from HARBOR | --to HARBOR | --cancel]\n       fm-anchor.sh allstop --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh aheadfull --anchor DIRECTORY [--vessel NAME] [--if-pending -- COMMAND [ARG...]]\n       fm-anchor.sh status --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh scuttle --anchor DIRECTORY [--vessel NAME] (--confirm | --interactive)\nAll operations accept --vessel NAME (default flagship). list --anchor DIRECTORY [--vessel NAME] prints registered names without SSH or writes.\nVessels live at .firstmate/NAME with sibling NAME.json and NAME.lock.\nSailing requires identical physical anchor paths and SSH/rsync; unconfirmed source stops prevent copying.\nRun --to from a separate terminal and keep the source online until destination acknowledgement.\nSail --cancel revokes an inactive destination before reopening the source; unavailable or active destinations refuse.\nInterrupted initialization resumes on open or init. Host XDG paths are unchanged.\nOpen prompts to initialize or sail before running the supplied command.\nAllstop is also available as fm-raise-anchor.sh; terminal escalation offers SIGTERM [Y/n], then SIGKILL [y/N].\nNoninteractive stopping refuses remaining processes without assuming consent.\nScuttle irreversibly discards all local vessel work and history; --confirm or typed --interactive confirmation is required.\n'; }
+  printf 'Usage: fm-anchor.sh init --anchor DIRECTORY [--vessel NAME] --agent NAME\n       fm-anchor.sh check --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh run --anchor DIRECTORY [--vessel NAME] -- COMMAND [ARG...]\n       fm-anchor.sh open --anchor DIRECTORY [--vessel NAME] --agent NAME -- COMMAND [ARG...]\n       fm-anchor.sh sail --anchor DIRECTORY [--vessel NAME] [--from HARBOR | --to HARBOR | --cancel]\n       fm-anchor.sh allstop --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh aheadfull --anchor DIRECTORY [--vessel NAME] [--if-pending -- COMMAND [ARG...]]\n       fm-anchor.sh helm --anchor DIRECTORY [--vessel NAME] (list | take TASK GENERATION)\n       fm-anchor.sh status --anchor DIRECTORY [--vessel NAME]\n       fm-anchor.sh scuttle --anchor DIRECTORY [--vessel NAME] (--confirm | --interactive)\nHelm list prints tab-separated task ID, generation and label for local Helm-capable Pi workers. Pass the task ID and generation from the same row to helm take in your terminal; /yield returns the session to Firstmate.\nAll operations accept --vessel NAME (default flagship). list --anchor DIRECTORY [--vessel NAME] prints registered names without SSH or writes.\nVessels live at .firstmate/NAME with sibling NAME.json and NAME.lock.\nSailing requires identical physical anchor paths and SSH/rsync; unconfirmed source stops prevent copying.\nRun --to from a separate terminal and keep the source online until destination acknowledgement.\nSail --cancel revokes an inactive destination before reopening the source; unavailable or active destinations refuse.\nInterrupted initialization resumes on open or init. Host XDG paths are unchanged.\nOpen prompts to initialize or sail before running the supplied command.\nAllstop is also available as fm-raise-anchor.sh; terminal escalation offers SIGTERM [Y/n], then SIGKILL [y/N].\nNoninteractive stopping refuses remaining processes without assuming consent.\nScuttle irreversibly discards all local vessel work and history; --confirm or typed --interactive confirmation is required.\n'; }
 case "${1:-}" in
   -h|--help) usage --help; exit 0 ;;
   _peer)
@@ -72,7 +74,7 @@ case "${1:-}" in
 esac
 mode=${1:-}
 case "$mode" in
-  init|check|run|open|sail|allstop|aheadfull|status|list|scuttle) ;;
+  init|check|run|open|sail|allstop|aheadfull|helm|status|list|scuttle) ;;
   *) usage >&2; exit 2 ;;
 esac
 [ "$#" -ge 3 ] || { usage >&2; exit 2; }
@@ -110,6 +112,9 @@ case "$mode" in
       [ "$#" -ge 3 ] && [ "$1" = --if-pending ] && [ "$2" = -- ] || { usage >&2; exit 2; }
       shift 2
     fi
+    ;;
+  helm)
+    { [ "$#" -eq 1 ] && [ "$1" = list ]; } || { [ "$#" -eq 3 ] && [ "$1" = take ]; } || { usage >&2; exit 2; }
     ;;
   check|allstop|status|list) [ "$#" -eq 0 ] || { usage >&2; exit 2; } ;;
   scuttle)
@@ -273,6 +278,10 @@ else
 fi
 if [ "$mode" = init ] || [ "$mode" = run ]; then
   printf '%s\n' "$snapshot" | python3 "$(dirname "${BASH_SOURCE[0]}")/fm-vessel.py" _projects --anchor "$anchor" --vessel "$vessel_name" >/dev/null
+fi
+if [ "$mode" = helm ]; then
+  exec 9>&-
+  exec python3 "$(dirname "${BASH_SOURCE[0]}")/fm_helm.py" "$@"
 fi
 if [ "$mode" != run ]; then printf '%s\n' "$record"; exit 0; fi
 exec 9>&-

@@ -4691,6 +4691,13 @@ EOF
     watcher_checkpoint
     kind=$(window_kind "$w")
     task=$(window_to_task "$w" "$STATE")
+    if [ -n "$task" ] && [ -d "$STATE/$task.task-tmp" ]; then
+      # shellcheck source=bin/fm-helm-lib.sh
+      . "$SCRIPT_DIR/fm-helm-lib.sh"
+      if helm_dir=$(fm_helm_directory "$STATE" "$task") && [ -f "$helm_dir/pending" ]; then
+        continue
+      fi
+    fi
     # Steering-inbox loss detection runs before the secondmate stale
     # exemption below, because a mate's steers land in an inbox too.
     [ -z "$task" ] || inbox_steer_check "$w" "$task"

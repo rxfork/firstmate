@@ -640,7 +640,7 @@ sailing_stops_registered_work_without_discarding_state() (
   setup_harbors "known-work-$already_stopped"
   bash "$ANCHOR_CLI" init --anchor "$FM_ANCHOR" --agent pi >/dev/null
   mkdir -p "$FM_FIXTURE_WORLD/source-core/bin" "$TMUX_TMPDIR/tmux-$(id -u)"
-  cp "$ROOT/bin/fm-anchor.sh" "$ROOT/bin/fm-vessel.py" "$ROOT/bin/"fm_{raise_anchor,vessel_recovery}.py "$FM_FIXTURE_WORLD/source-core/bin/"
+  cp "$ROOT/bin/fm-anchor.sh" "$ROOT/bin/fm-vessel.py" "$ROOT/bin/"fm_{helm,raise_anchor,vessel_recovery}.py "$FM_FIXTURE_WORLD/source-core/bin/"
   printf '#!/bin/sh\nprintf "state: parked · fixture\\n"\n' > "$FM_FIXTURE_WORLD/source-core/bin/fm-crew-state.sh"
   chmod +x "$FM_FIXTURE_WORLD/source-core/bin/fm-crew-state.sh"
   for entry in 'fm-control.sh control' 'fm-watch-arm.sh watch'; do
@@ -1146,6 +1146,8 @@ sailing_copies_and_redirects_origin() (
   mkdir -p "$FM_HOME/pi/primary"
   printf 'conversation\n' > "$FM_HOME/pi/primary/session.jsonl"
   printf 'old socket\n' > "$FM_HOME/tmux/socket"
+  mkdir -p "$FM_HOME/state/task.task-tmp/helm.s1.1.1/local"
+  touch "$FM_HOME/state/task.task-tmp/helm.s1.1.1/local/launch.sh"
   mkdir -p "$FM_HOME/state/task.git-hooks"
   printf '#!/bin/sh\nexit 0\n' > "$FM_HOME/state/task.git-hooks/pre-commit"
   chmod 500 "$FM_HOME/state/task.git-hooks/pre-commit" "$FM_HOME/state/task.git-hooks"
@@ -1164,6 +1166,7 @@ sailing_copies_and_redirects_origin() (
   [ "$(< "$FM_HOME/projects/work")" = 'uncommitted work' ] || fail 'sailing lost working data'
   [ "$(< "$FM_HOME/pi/primary/session.jsonl")" = conversation ] || fail 'sailing lost primary history'
   [ ! -e "$FM_HOME/tmux/socket" ] || fail 'sailing copied host runtime sockets'
+  [ ! -e "$FM_HOME/state/task.task-tmp/helm.s1.1.1/local" ] || fail 'sailing copied host Helm launch material'
   [ "$(git -C "$TREEHOUSE_ROOT/task" status --porcelain)" = ' M file' ] && [ "$(< "$TREEHOUSE_ROOT/task/file")" = uncommitted ] || fail 'linked Git worktree or uncommitted changes were lost'
   [ -x "$FM_HOME/state/task.git-hooks/pre-commit" ] && [ "$(stat -c %a "$FM_HOME/state/task.git-hooks")" = 500 ] || fail 'managed Git hook permissions changed'
   jq -e --arg id "$identity" '.vessel_id == $id and .anchored and .harbor == "laptop" and .last_known_harbor == "laptop" and (.known_harbors | sort) == ["desktop","laptop"]' "$FM_ANCHOR/.firstmate/flagship.json" >/dev/null || fail 'arrival did not record identity and harbors'
@@ -1404,7 +1407,7 @@ recovery_fixture() {
   mkdir -p "$anchor" "$1/core/bin" "$1/fakebin"
   configure "$anchor"
   bash "$ANCHOR_CLI" init --anchor "$anchor" --agent pi >/dev/null
-  cp "$ROOT/bin/"fm-{anchor.sh,vessel.py,vessel-lock-lib.sh,busy-lib.sh,wake-lib.sh,path-lib.sh,tmux-worker.py} "$ROOT/bin/"fm_{raise_anchor,vessel_recovery}.py "$1/core/bin/"
+  cp "$ROOT/bin/"fm-{anchor.sh,vessel.py,vessel-lock-lib.sh,busy-lib.sh,wake-lib.sh,path-lib.sh,tmux-worker.py} "$ROOT/bin/"fm_{helm,raise_anchor,vessel_recovery}.py "$1/core/bin/"
   for dir in 'fakebin/tmux tmux' 'fakebin/no-mistakes daemon' 'core/bin/fm-control.sh control' 'core/bin/fm-watch-arm.sh watch' 'core/bin/fm-crew-state.sh crew'; do
     read -r tool mode <<< "$dir"
     printf '#!/bin/sh\nexec python3 "%s/tests/fixtures/fm-vessel-recovery.py" %s "$@"\n' "$ROOT" "$mode" > "$1/$tool"

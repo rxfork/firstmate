@@ -391,8 +391,15 @@ fm_task_inbox_doorbell_line() {  # <record-path>
 # whose Enter never landed, so on an agent not reported busy it is submitted
 # rather than skipped; skipping it would block every later ring. On both paths
 # a lost first Enter gets one confirmed retry.
-fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
+fm_task_inbox_ring() (  # <backend> <target> <record-path> [expected-label]
   local backend=$1 target=$2 rec=$3 label=${4:-} line cstate verdict
+  local inbox=${rec%/*} id state helm_dir
+  id=${inbox##*/}; id=${id%.inbox}; state=${inbox%/*}
+  if [ -d "$state/$id.task-tmp" ]; then
+    # shellcheck source=bin/fm-helm-lib.sh
+    . "$_FM_TASK_INBOX_LIB_DIR/fm-helm-lib.sh"
+    if helm_dir=$(fm_helm_directory "$state" "$id") && ! fm_helm_send_guard "$helm_dir"; then return 3; fi
+  fi
   case "$(fm_backend_agent_state "$backend" "$target" 2>/dev/null || true)" in
     dead|missing) return 3 ;;
   esac
@@ -423,7 +430,7 @@ fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
   # (empty, pending, unknown, ...) is deliberately ignored, never proof.
   [ "$verdict" != send-failed ] || return 2
   return 0
-}
+)
 
 # Whether the composer's content, ignoring line wrapping, is exactly <line>.
 fm_task_inbox_composer_holds() {  # <backend> <target> <line> [expected-label]

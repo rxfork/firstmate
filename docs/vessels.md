@@ -43,8 +43,7 @@ Keep credentials out of these files. Compute instructions do not provision capac
 ## Local setup
 
 `fm-anchor.sh` derives and exports the vessel layout, tmux worker environment and portable tool-state locations for `init`, `check` and `run`.
-The personal dotfiles launcher supplies the confirmation prompt, Nono policy, Pi flags and personal preference defaults.
-Pi runs directly in the current terminal pane; tmux is for workers only.
+The caller supplies the command and its arguments.
 Existing ordinary Firstmate home and backend selection remain unchanged.
 
 ```sh
@@ -95,7 +94,7 @@ Explicit supported directory overrides must still resolve inside the vessel and 
 The tmux socket directory is vessel-local and ambient multiplexer routing is cleared.
 Host XDG paths, including an unset `XDG_CACHE_HOME`, remain unchanged and are not vessel directory options.
 Existing records with the former vessel-cache option remain readable, but that option is no longer exported or required for launch.
-`run` exports the resolved environment before executing its command, so Nono and Pi inherit it without shell sourcing or `eval`.
+`run` exports the resolved environment before executing its command, so the supplied command inherits it without shell sourcing or `eval`.
 
 `FM_WORKER_ENV_FORWARD` is one cumulative, whitespace-separated list of variable names.
 Personal environment configuration supplies names; core appends its required portable runtime names while preserving those additions.
@@ -131,7 +130,7 @@ The anchored harbor is authoritative; a registered unanchored local copy is disp
 Core incrementally mirrors the source into the same `.firstmate/NAME/` directory with rsync `--archive --delete --delete-excluded --partial`, updates the origin and enables the destination only after sync and acknowledgement succeed.
 Files removed at the source are deleted from the receiving cache, unchanged files are reused, and interrupted transfers retry against that same cache.
 There is no staging directory or automatic archive of the previous cache.
-Host tools, authentication, tmux sockets and the old primary-session lock are not transported.
+Host tools, authentication, private Helm launch recipes, tmux sockets and the old primary-session lock are not transported.
 Durable state, repositories, linked Git worktrees, uncommitted changes and primary conversations are copied without rewriting paths or preferences.
 Existing files under a vessel's `cache/` directory still travel as ordinary payload; no host cache directory is redirected or collected.
 Other persisted runtime records are left to ordinary Firstmate recovery; transfer does not resume worker processes.
@@ -144,7 +143,6 @@ If every reachable hint is stale, supply a known source explicitly with `--from`
 Reopening an unfinished sail prompts to resume sailing, cancel the transfer, or quit without changes.
 Resuming at the source sends the vessel to its reserved destination; resuming at the destination pulls it from the source.
 Cancelling at the source reopens it there; cancelling at the destination forwards the request to the source and exits without launching an incomplete local vessel.
-Explicit cancellation is also available as `sail --cancel` (or `firstmate ANCHOR sail --cancel` through the personal launcher).
 Cancellation locks and revokes the destination's inactive arrival before reopening the source; it preserves both payloads and invalidates delayed activation requests.
 Each handoff is identified separately, including push retries, so an old acknowledgement cannot activate a later transfer.
 An active, unreachable, busy or unrelated destination prevents cancellation rather than risking two active copies.
@@ -195,9 +193,12 @@ bash bin/fm-anchor.sh status --anchor /absolute/anchor
 bash bin/fm-raise-anchor.sh --anchor /absolute/anchor
 # Or use the core allstop command directly:
 bash bin/fm-anchor.sh allstop --anchor /absolute/anchor
-# Recover workers without opening the primary (the personal launcher calls this via aheadfull):
+# Recover workers without opening the primary:
 bash bin/fm-anchor.sh aheadfull --anchor /absolute/anchor
 ```
+
+For a Pi worker at the helm, `allstop` requests shutdown and verifies the foreground writer has exited.
+`aheadfull` leaves a live writer alone; a pending transfer record alone does not prevent recovery.
 
 Local allstop checkpoints the vessel's tmux server and pane identities and the worker's isolated directory and instruction reference in a private receipt under the vessel state directory.
 It records confirmed worker stops before removing a live server.
@@ -210,9 +211,8 @@ Each worker uses the existing relaunch transaction in its recorded worktree.
 Completed and currently validation-waiting tasks are not relaunched, and a validation daemon that was running is restarted and checked without submitting another validation.
 Waiting ownership is rechecked during recovery; an old pause declaration alone does not strand a stopped worker.
 Scout promotion and review parking cannot change task records while vessel recovery owns them.
-The personal launcher's `aheadfull` runs recovery without opening Pi.
 When a relaunch fails without publishing a new worker and its original or recovery-owned pane is verified stopped, recovery leaves that worker stopped, preserves its local work, notifies the primary, and continues with the remaining workers.
-`firstmate launch` opens Pi after recovery finishes, including when a verified stopped worker was deferred or one worker needs reconciliation.
+`aheadfull --if-pending -- COMMAND` runs the supplied command after recovery, including when a verified stopped worker was deferred or one worker needs reconciliation.
 Task-local uncertainty preserves that worker untouched, records an actionable notification for the primary and lets unrelated workers recover; it never authorizes a duplicate.
 Review a deferred worker's relaunch record and backlog before retrying that worker individually.
 Interactive retries use the same publication and acknowledgement checks as automatic recovery, and a stale deferred record cannot restart or discard a newer incarnation.
@@ -226,7 +226,7 @@ Use `allstop` to stop a partially resumed vessel again; it rechecks present work
 A disappearing pane is reconciled through the shared terminal-absence proof; a failed ordinary exit remains eligible for the existing identity-bound, operator-approved stop procedure.
 An incomplete shutdown does not authorize replacement over surviving writer processes.
 
-On Linux, `firstmate launch` detects a changed boot ID and runs recovery before opening Pi, even without a prior `allstop`.
+On Linux, `aheadfull` detects a changed boot ID and runs recovery even without a prior `allstop`.
 This does not launch anything at system boot or stop a reachable tmux server.
 Verified reboot recovery retires the previous boot's primary PID before checkpointing the new boot, so a reused unrelated PID cannot block a later stop.
 A missing or stale socket on the same boot does not trigger automatic recovery.
@@ -246,7 +246,7 @@ There is no automatic force-stop fallback, generic process manager or automatic 
 
 Scuttling irreversibly discards the local vessel, including repositories, uncommitted work, tool state and conversation history.
 Run it from a separate terminal, not from the primary being stopped.
-The personal launcher requires typing `SCUTTLE`; direct core callers must explicitly confirm:
+Use `--interactive` to type `SCUTTLE`, or explicitly confirm with `--confirm`:
 
 ```sh
 bash bin/fm-anchor.sh scuttle --anchor /absolute/anchor --confirm
@@ -265,4 +265,4 @@ There is no trash, backup or automatic force-stop fallback.
 Run `bash bin/fm-test-run.sh tests/fm-anchor.test.sh` for the executable anchoring/gate contract.
 The core cases also exercise interrupted initialization, unchanged host XDG paths, branch fallback, cancellation and delayed activation, independent names, read-only listing, sibling locks and live work, name/path validation, portable environment defaults, cumulative forwarding, empty incoming lists, nested execution and simulated multi-harbor sailing.
 The harbor fixtures execute real core peer commands and real local rsync copies without accessing live vessels or SSH servers.
-Interactive Pi/Nono startup and tmux worker launch must be tested in a terminal with PTY access; these checks are not a claim that an interactive session ran.
+The anchor fixtures do not exercise an interactive Pi session; `tests/fm-pi-helm-live.test.sh` tests the core handoff with a disposable home and a real Pi worker.

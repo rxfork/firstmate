@@ -647,6 +647,8 @@ def rsync_payload(anchor, record, source, destination):
     filters = [
         "--exclude=/" + re.sub(r"([\\*?\[])", r"\\\1", path) for path in exclusions
     ]
+    # Helm launch recipes may carry explicitly forwarded host credentials.
+    filters.append("--exclude=/" + re.sub(r"([\\*?\[])", r"\\\1", str(state)) + "/*.task-tmp/helm.*/local/")
     vessel.mkdir(mode=0o700, exist_ok=True)
     subprocess.run(
         [
@@ -1398,6 +1400,12 @@ def main():
                             for entry in recovery.receipt["tasks"].values()
                         )
                     )
+                    if not (pending or rebooted) and (not recovery.receipt or recovery.receipt["shutdown"]):
+                        from fm_helm import reconcile
+
+                        if reconcile(recovery) and not recovery.receipt:
+                            recovery.mark_boot()
+                            return
                     if args.if_pending and not (pending or rebooted):
                         if recovery.receipt:
                             recovery.report_deferred()

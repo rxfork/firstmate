@@ -507,6 +507,14 @@ shift
 if [ -n "$TARGET_META" ]; then
   LEASE_GUARD_TASK=$(fm_send_id_from_meta "$TARGET_META")
   if [ -n "$LEASE_GUARD_TASK" ]; then
+    if [ -d "$STATE/$LEASE_GUARD_TASK.task-tmp" ]; then
+      # shellcheck source=bin/fm-helm-lib.sh
+      . "$SCRIPT_DIR/fm-helm-lib.sh"
+      if helm_dir=$(fm_helm_directory "$STATE" "$LEASE_GUARD_TASK") && ! fm_helm_send_guard "$helm_dir"; then
+        echo "error: $LEASE_GUARD_TASK is at the helm or awaiting return; use /yield in the foreground session, or retry the handoff using fm-anchor.sh helm" >&2
+        exit "$FM_LEASE_REFUSE_EXIT"
+      fi
+    fi
     fm_lease_guard "$LEASE_GUARD_TASK" "steer (fm-send)"
     trap 'fm_lease_guard_release' EXIT
   fi

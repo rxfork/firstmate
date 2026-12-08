@@ -266,6 +266,14 @@ fm_lease_clear_stale() {
 fm_lease_guard() {
   local task=$1 action=$2 actor lock lease_actor
   fm_lease_valid_id "$task" || return 0
+  if [ -d "$STATE/$task.task-tmp" ]; then
+    # shellcheck source=bin/fm-helm-lib.sh
+    . "$FM_LEASE_LIB_DIR/fm-helm-lib.sh"
+    local helm_dir
+    if helm_dir=$(fm_helm_directory "$STATE" "$task") && [ -f "$helm_dir/pending" ]; then
+      python3 "$FM_LEASE_LIB_DIR/fm_helm.py" guard "$STATE" "$task" "${helm_dir##*/helm.}" || exit "$FM_LEASE_REFUSE_EXIT"
+    fi
+  fi
   actor=$(fm_lease_actor) || exit "$FM_LEASE_REFUSE_EXIT"
   case "${PI_CODING_AGENT:-}:${FM_SUPERVISION_ACTOR:-}" in
     true:*|*:main|*:branch) ;;
