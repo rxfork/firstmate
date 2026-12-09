@@ -75,6 +75,29 @@ assert_refused_without_mutation() {  # <case> <id> <description>
   [ ! -s "$dir/runtime.log" ] || fail "$description: runtime command ran before refusal: $(cat "$dir/runtime.log")"
 }
 
+test_request_refusals_identify_the_rejecting_check() {
+  local dir rc reason shape
+  dir=$(make_case request-diagnostics)
+  for shape in missing unsafe extra; do
+    case "$shape" in
+      missing) set --; reason='missing task id' ;;
+      unsafe) set -- '../unsafe'; reason='unsafe task id' ;;
+      extra) set -- completed-task --unsupported; reason='unexpected argument after task id' ;;
+    esac
+    rc=0
+    FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$ROOT" \
+      FM_RUNTIME_LOG="$dir/runtime.log" PATH="$dir/fakebin:$PATH" \
+      bash "$TEARDOWN" "$@" > "$dir/stdout" 2> "$dir/stderr" || rc=$?
+    [ "$rc" -eq 2 ] || fail "$shape request did not exit 2 (rc=$rc)"
+    assert_grep "$reason" "$dir/stderr" "$shape request did not identify its rejecting check"
+    [ ! -s "$dir/runtime.log" ] || fail "$shape request invoked a runtime command"
+    assert_present "$dir/worktree/sentinel" "$shape request changed saved work"
+  done
+  assert_no_grep 'unsafe task id' "$dir/stderr" \
+    'a valid task id with an unsupported argument was blamed on the task id'
+  pass "fm-teardown: missing id, unsafe id, and extra argument have distinct safe diagnostics"
+}
+
 test_invalid_endpoint_records_refuse_before_mutation() {
   local dir id=endpoint-a
 
@@ -1602,6 +1625,7 @@ test_already_gone_endpoint_still_completes_without_a_refusal() {
   pass "fm-teardown: an already-exited endpoint, and a server that is already gone, still complete cleanup silently"
 }
 
+test_request_refusals_identify_the_rejecting_check
 test_invalid_endpoint_records_refuse_before_mutation
 test_worktree_identity_refusal_names_the_repair_path
 test_control_lock_contention_refuses_before_mutation

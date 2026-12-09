@@ -733,7 +733,7 @@ test_invalid_entrypoints_have_zero_side_effects() {
     rc=$?
     set -e
     [ "$rc" -ne 0 ] || fail "teardown accepted invalid task ID"
-    [ "$(cat "$dir/stderr")" = 'error: invalid teardown request' ] \
+    [ "$(cat "$dir/stderr")" = 'error: invalid teardown request: unsafe task id (use letters, digits, dots, underscores, or hyphens; no leading dot)' ] \
       || fail "teardown invalid task ID diagnostic was not fixed"
     after=$(state_snapshot "$dir/home/state")
     [ "$after" = "$before" ] || fail "teardown invalid task ID changed state"

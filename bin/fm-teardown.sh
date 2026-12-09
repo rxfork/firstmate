@@ -532,8 +532,13 @@ teardown_export_records() {  # <state> <task-id>
     }
 }
 
-if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then
-  echo "error: invalid teardown request" >&2
+if [ "$#" -lt 1 ]; then
+  echo "error: invalid teardown request: missing task id" >&2
+  echo "usage: fm-teardown.sh <task-id> [--force] [--legacy-record] [--resume-cleanup]" >&2
+  exit 2
+fi
+if ! fm_task_id_path_safe "$1"; then
+  echo "error: invalid teardown request: unsafe task id (use letters, digits, dots, underscores, or hyphens; no leading dot)" >&2
   exit 2
 fi
 ID=$1
@@ -548,7 +553,8 @@ while [ "$#" -gt 0 ]; do
     --legacy-record) LEGACY_RECORD_GIVEN=1 ;;
     --resume-cleanup) RESUME_CLEANUP=1 ;;
     *)
-      echo "error: invalid teardown request" >&2
+      echo "error: invalid teardown request: unexpected argument after task id" >&2
+      echo "usage: fm-teardown.sh <task-id> [--force] [--legacy-record] [--resume-cleanup]" >&2
       exit 2
       ;;
   esac
