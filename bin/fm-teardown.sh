@@ -541,6 +541,7 @@ if ! fm_task_id_path_safe "$1"; then
   echo "error: invalid teardown request: unsafe task id (use letters, digits, dots, underscores, or hyphens; no leading dot)" >&2
   exit 2
 fi
+TEARDOWN_ORIGINAL_ARGS=("$@")
 ID=$1
 TEARDOWN_LOST_SLOT_EXIT=4
 FORCE=
@@ -564,6 +565,11 @@ fm_backlog_directory_present "$STATE" "state directory" || {
   echo "error: teardown refused: $FM_BACKLOG_TRANSITION_ERROR" >&2
   exit 1
 }
+# Restart before taking lifecycle locks: exec would strand their original owner.
+fm_refuse_if_gate_agent
+# shellcheck source=bin/fm-vessel-lock-lib.sh
+. "$SCRIPT_DIR/fm-vessel-lock-lib.sh"
+fm_vessel_guard_mutation "${BASH_SOURCE[0]}" "${TEARDOWN_ORIGINAL_ARGS[@]}" || exit 1
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # Supervision lease guard: post-landing cleanup is overlap territory between
@@ -664,12 +670,6 @@ fm_lock_try_acquire "$CONTROL_LOCK" || {
   exit 1
 }
 CONTROL_LOCK_HELD=1
-# Fail closed before any fleet mutation: a no-mistakes gate agent must never tear
-# down a worktree (see bin/fm-gate-refuse-lib.sh).
-fm_refuse_if_gate_agent
-# shellcheck source=bin/fm-vessel-lock-lib.sh
-. "$SCRIPT_DIR/fm-vessel-lock-lib.sh"
-fm_vessel_guard_mutation "${BASH_SOURCE[0]}" "$@" || exit 1
 FM_LOCK_LOG_PREFIX=teardown
 
 fm_backlog_record_present "$META" "task record" "$STATE" || {

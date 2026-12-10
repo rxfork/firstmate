@@ -75,6 +75,105 @@ assert_refused_without_mutation() {  # <case> <id> <description>
   [ ! -s "$dir/runtime.log" ] || fail "$description: runtime command ran before refusal: $(cat "$dir/runtime.log")"
 }
 
+test_vessel_restart_preserves_arguments_and_releases_locks() (
+  local dir id=restart-task rc mode
+  for mode in ordinary force resume; do
+    dir=$(make_case "vessel-restart-$mode")
+    mark_case_as_treehouse_pool "$dir"
+    fm_write_meta "$dir/home/state/$id.meta" \
+      "window=firstmate:fm-$id" "endpoint_task_id=$id" \
+      "worktree=$dir/worktree" "project=$dir/project" "kind=ship" "mode=local-only"
+    export FM_ANCHOR="$dir/anchor" FM_VESSEL=flagship
+    mkdir -p "$FM_ANCHOR/.firstmate"
+    : > "$FM_ANCHOR/.firstmate/flagship.lock"
+    case "$mode" in
+      ordinary) set -- "$id" ;;
+      force)
+        set -- "$id" --legacy-record --force
+        cat > "$dir/fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+printf 'treehouse <%s>\n' "$1" >> "$FM_RUNTIME_LOG"
+[ "$1" = return ] || exit 0
+[ -e "$FM_HOME/state/.control-restart-task.lock" ] || exit 91
+# The shared vessel lock must still exclude recovery during destructive work.
+if flock -x -n "$FM_ANCHOR/.firstmate/flagship.lock" true; then exit 92; fi
+SH
+        ;;
+      resume) set -- "$id" --resume-cleanup ;;
+    esac
+    rc=0
+    FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$ROOT" \
+      FM_RUNTIME_LOG="$dir/runtime.log" PATH="$dir/fakebin:$PATH" \
+      bash "$TEARDOWN" "$@" > "$dir/stdout" 2> "$dir/stderr" || rc=$?
+    assert_no_grep 'missing task id' "$dir/stderr" "vessel restart lost the task id ($mode, rc=$rc)"
+    case "$mode" in
+      ordinary)
+        [ "$rc" -eq 1 ] || fail "ordinary restart should refuse dirty work (rc=$rc): $(cat "$dir/stderr")"
+        assert_grep 'untracked' "$dir/stderr" 'restarted cleanup did not reach the dirty-work check'
+        assert_present "$dir/home/state/$id.meta" 'dirty refusal removed the task record'
+        assert_present "$dir/worktree/sentinel" 'dirty refusal removed saved work'
+        [ ! -s "$dir/runtime.log" ] || fail 'dirty refusal invoked the runtime'
+        ;;
+      force)
+        [ "$rc" -eq 0 ] || fail "forced fixture cleanup failed (rc=$rc): $(cat "$dir/stderr")"
+        assert_absent "$dir/home/state/$id.meta" 'restart did not complete cleanup'
+        assert_grep 'treehouse <return>' "$dir/runtime.log" 'restart lost --force or failed to return the slot'
+        ;;
+      resume)
+        [ "$rc" -eq 0 ] || fail "resume restart failed (rc=$rc): $(cat "$dir/stderr")"
+        assert_present "$dir/home/state/$id.meta" 'resume without a receipt removed the task'
+        [ ! -s "$dir/runtime.log" ] || fail 'restart lost --resume-cleanup'
+        ;;
+    esac
+    assert_absent "$dir/home/state/.control-$id.lock" 'restart leaked the control lock'
+    # Every project/control/lease lock must be gone, including pre-restart holds.
+    [ -z "$(find "$dir/home/state" -name '*.lock' -print)" ] || fail 'restart leaked a lifecycle lock'
+    flock -x -n "$FM_ANCHOR/.firstmate/flagship.lock" true || fail 'restart leaked the vessel lock'
+  done
+  pass 'fm-teardown: real vessel restart preserves task and flags, retains dirty-work checks, and releases lifecycle locks'
+)
+
+test_vessel_restart_refuses_without_leaking_locks() (
+  local dir id=protected-task mode rc
+  for mode in exclusive pending forged; do
+    dir=$(make_case "vessel-refusal-$mode")
+    mark_case_as_treehouse_pool "$dir"
+    fm_write_meta "$dir/home/state/$id.meta" \
+      "window=firstmate:fm-$id" "endpoint_task_id=$id" \
+      "worktree=$dir/worktree" "project=$dir/project" "kind=ship"
+    export FM_ANCHOR="$dir/anchor" FM_VESSEL=flagship
+    mkdir -p "$FM_ANCHOR/.firstmate"
+    : > "$FM_ANCHOR/.firstmate/flagship.lock"
+    set -- bash "$TEARDOWN" "$id"
+    case "$mode" in
+      exclusive) set -- flock -x -n --close "$FM_ANCHOR/.firstmate/flagship.lock" "$@" ;;
+      pending) printf '{"body":{"phase":"stopping"}}\n' > "$dir/home/state/.vessel-recovery.json" ;;
+      forged) set -- env FM_VESSEL_MUTATOR="$TEARDOWN" "$@" ;;
+    esac
+    rc=0
+    FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$dir/home/state" \
+      FM_RUNTIME_LOG="$dir/runtime.log" PATH="$dir/fakebin:$PATH" \
+      "$@" > "$dir/stdout" 2> "$dir/stderr" || rc=$?
+    case "$mode" in
+      exclusive) [ "$rc" -eq 75 ] || fail "exclusive lock refusal returned $rc" ;;
+      pending)
+        [ "$rc" -eq 1 ] || fail "pending recovery refusal returned $rc"
+        assert_grep 'vessel recovery is pending' "$dir/stderr" 'pending recovery check was bypassed'
+        ;;
+      forged)
+        [ "$rc" -eq 1 ] || fail "forged restart refusal returned $rc"
+        assert_grep 'cannot verify shared vessel lock ownership' "$dir/stderr" 'restart marker bypassed lock verification'
+        ;;
+    esac
+    assert_present "$dir/home/state/$id.meta" 'vessel refusal removed the task record'
+    assert_present "$dir/worktree/sentinel" 'vessel refusal removed saved work'
+    [ ! -s "$dir/runtime.log" ] || fail 'vessel refusal invoked the runtime'
+    [ -z "$(find "$dir/home/state" -name '*.lock' -print)" ] || fail 'vessel refusal leaked a lifecycle lock'
+    flock -x -n "$FM_ANCHOR/.firstmate/flagship.lock" true || fail 'vessel refusal leaked the shared lock'
+  done
+  pass 'fm-teardown: exclusive recovery, pending recovery, and forged restart markers refuse without mutation or leaked locks'
+)
+
 test_request_refusals_identify_the_rejecting_check() {
   local dir rc reason shape
   dir=$(make_case request-diagnostics)
@@ -1666,6 +1765,8 @@ test_already_gone_endpoint_still_completes_without_a_refusal() {
   pass "fm-teardown: an already-exited endpoint, and a server that is already gone, still complete cleanup silently"
 }
 
+test_vessel_restart_preserves_arguments_and_releases_locks || exit $?
+test_vessel_restart_refuses_without_leaking_locks || exit $?
 test_request_refusals_identify_the_rejecting_check
 test_invalid_endpoint_records_refuse_before_mutation
 test_worktree_identity_refusal_names_the_repair_path
