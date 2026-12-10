@@ -1851,6 +1851,7 @@ await settle(() => (globalThis.__fmPrompts ?? []).length === 2, "heartbeat wake 
 // escalate a captain-worthy finding into one main turn.
 const heartbeatSession = globalThis.__fmSessions[globalThis.__fmSessions.length - 1];
 const heartbeatReport = heartbeatSession.options.customTools.find((tool) => tool.name === "fm_branch_report");
+const beforeNoopMessages = sentToMain.length;
 await heartbeatReport.execute(
   "heartbeat-noop",
   { task: "fleet", verdict: "routine", summary: "fleet reviewed, nothing changed", silent: true },
@@ -1858,9 +1859,9 @@ await heartbeatReport.execute(
   undefined,
   {},
 );
-const noopMerge = sentToMain[sentToMain.length - 1];
-if (noopMerge.options.triggerTurn) throw new Error("a no-op heartbeat pass must not open a main turn");
-if (noopMerge.message.display !== false) throw new Error("a no-op heartbeat pass must not render a merge note");
+if (sentToMain.length !== beforeNoopMessages) {
+  throw new Error("a silent no-op heartbeat must not consume main context");
+}
 const storedNoop = readFileSync(`${home}/state/branch-outcomes.jsonl`, "utf8")
   .trim()
   .split("\n")
@@ -1892,9 +1893,8 @@ const silentTaskResult = await heartbeatReport.execute(
   {},
 );
 if (silentTaskResult.isError) throw new Error(`a silent task-level routine outcome was refused: ${JSON.stringify(silentTaskResult)}`);
-const taskNoChangeMerge = sentToMain[sentToMain.length - 1];
-if (sentToMain.length !== sentBeforeSilentTask + 1 || taskNoChangeMerge.message.display !== false) {
-  throw new Error("a silent task-level no-change outcome rendered a note or was not delivered");
+if (sentToMain.length !== sentBeforeSilentTask) {
+  throw new Error("a silent task-level no-change outcome must not consume main context");
 }
 const storedTaskNoChange = outcomeScript(["list", "--recent", "100"]).split("\n").filter(Boolean)
   .map((line) => JSON.parse(line)).find((row) => row.task === "task-9" && row.summary === taskNoChangeSummary);

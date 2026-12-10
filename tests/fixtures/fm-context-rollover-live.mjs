@@ -12,12 +12,12 @@ const source = fileURLToPath(new URL("../../.pi/extensions/", import.meta.url));
 const lab = mkdtempSync(join(tmpdir(), "fm-context-rollover-"));
 const pause = () => new Promise((done) => setTimeout(done, 35));
 try {
-  for (const mode of ["safe", "interrupted", "blocked", "below", "worker", "secondmate", "threshold", "vessel", "vessel-shared-dir", "vessel-foreign-dir"]) {
+  for (const mode of ["tool-loop", "safe", "interrupted", "blocked", "below", "worker", "secondmate", "threshold", "vessel", "vessel-shared-dir", "vessel-foreign-dir"]) {
     const repo = join(lab, mode, "repo");
     const anchor = join(lab, mode, "anchor");
     const vessel = mode.startsWith("vessel");
     const home = vessel ? join(anchor, ".firstmate/flagship") : repo;
-    const rollsOver = ["safe", "vessel", "interrupted"].includes(mode);
+    const rollsOver = ["tool-loop", "safe", "vessel", "interrupted"].includes(mode);
     const sessionDir = { vessel: "pi/primary", "vessel-foreign-dir": "state/branch-session" }[mode];
     const agent = join(lab, mode, "agent");
     const extensions = join(repo, ".pi/extensions");
@@ -38,7 +38,7 @@ import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@e
 import installRollover from "./.pi/extensions/fm-primary-context-rollover.ts";
 export default function(pi) {
   const mode = process.env.PROBE_MODE;
-  const rollsOver = ["safe", "vessel", "interrupted"].includes(mode);
+  const rollsOver = ["tool-loop", "safe", "vessel", "interrupted"].includes(mode);
   const log = (s) => appendFileSync(process.env.PROBE_TRACE, s + "\\n");
   // Override only the measured ratio, so Pi still exercises its real settle,
   // tool, command, and session-switch lifecycle without a huge transcript.
@@ -46,7 +46,7 @@ export default function(pi) {
     if (key !== "on") return Reflect.get(target, key);
     return (event, handler) => target.on(event, (record, ctx) => {
       const changed = Object.create(ctx);
-      if (event === "agent_settled") changed.getContextUsage = () => ({ tokens: ["below", "threshold"].includes(mode) ? 59999 : 60000 });
+      if (event === "agent_settled" || event === "turn_end") changed.getContextUsage = () => ({ tokens: ["below", "threshold"].includes(mode) ? 59999 : 60000 });
       const result = handler(record, changed);
       if (event === "session_before_compact") log(record.reason + ":" + String(result?.cancel === true));
       return result;
@@ -56,7 +56,11 @@ export default function(pi) {
     models: [{ id: "probe", name: "Synthetic rollover probe", reasoning: false, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 128 }],
     tokenSize: { min: 1, max: 1 } });
-  faux.setResponses([fauxAssistantMessage([fauxText("Original request finished")]),
+  pi.registerTool({ name: "probe_tick", label: "Probe", description: "Synthetic tool loop", parameters: { type: "object", properties: {} },
+    async execute() { return { content: [{ type: "text", text: "tick" }] }; } });
+  faux.setResponses([mode === "tool-loop"
+    ? fauxAssistantMessage([fauxToolCall("probe_tick", {})], { stopReason: "toolUse" })
+    : fauxAssistantMessage([fauxText("Original request finished")]),
     ...(rollsOver ? [fauxAssistantMessage([fauxToolCall("fm_stow_reset_safe", { resetSafe: true })], { stopReason: "toolUse" })] : []),
     fauxAssistantMessage([fauxText(rollsOver ? "Stow finished and safe" : "Stow unresolved")]),
     ...(mode === "interrupted" ? [fauxAssistantMessage([fauxText("Worker update handled")]),
@@ -71,8 +75,19 @@ export default function(pi) {
   pi.on("message_start", ({ message }) => {
     if (mode === "interrupted" && message.customType === "fm-context-stow") log("stow");
   });
+  let requests = 0, stowSeen = false;
+  pi.on("message_start", ({ message }) => {
+    if (message.customType === "fm-context-stow") {
+      stowSeen = true;
+      if (mode === "tool-loop") log("stow");
+    }
+  });
   pi.registerProvider("rollover-test", { baseUrl: "http://127.0.0.1/unused", apiKey: "synthetic",
-    api: faux.api, models: faux.models, streamSimple: (...args) => { log("request"); return faux.streamSimple(...args); } });
+    api: faux.api, models: faux.models, streamSimple: (...args) => {
+      requests += 1;
+      if (mode === "tool-loop" && requests === 2 && !stowSeen) log("missed-tool-boundary");
+      log("request"); return faux.streamSimple(...args);
+    } });
   pi.on("session_start", (event) => {
     const state = process.env.FM_HOME + "/state";
     writeFileSync(state + "/.lock", process.pid + "\\n");
@@ -112,8 +127,11 @@ export default function(pi) {
     try {
       const initial = await rpc("get_state");
       await rpc("prompt", { message: "Synthetic request" });
-      if (rollsOver) await waitFor(() => readTrace().includes("new"));
-      else await waitFor(() => events.filter((event) => event.type === "agent_settled").length >= (mode === "blocked" ? 2 : 1));
+      if (rollsOver) {
+        await waitFor(() => readTrace().includes("new") || readTrace().includes("missed-tool-boundary"));
+        assert.ok(!readTrace().includes("missed-tool-boundary"), "60% rollover missed a continuing tool turn");
+      }
+      else await waitFor(() => events.some((event) => event.type === "agent_settled"));
       if (mode === "threshold") {
         await rpc("prompt", { message: "Request after Pi's native compaction threshold" });
         await waitFor(() => events.filter((event) => event.type === "agent_settled").length >= 2);
@@ -123,6 +141,7 @@ export default function(pi) {
       }
       const final = await rpc("get_state");
       if (mode !== "threshold") assert.deepEqual(readTrace(), {
+        "tool-loop": ["startup", "request", "stow", "request", "request", "new"],
         safe: ["startup", "request", "request", "request", "new"],
         interrupted: ["startup", "request", "stow", "request", "request", "request", "stow", "request", "request", "new"],
         blocked: ["startup", "request", "request"],

@@ -1022,10 +1022,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   function deliverRoutineOutcome(row: OutcomeRow): void {
+    // The outcome store keeps no-change receipts; main has nothing to act on.
+    if (row.silent) return;
     const message = {
       customType: "fm-branch-merge",
       content: `${MERGE_NOTE_BOAT} ${row.task}: ${row.summary}`,
-      display: !row.silent,
+      display: true,
     };
     if (mainStreaming) pi.sendMessage(message, { deliverAs: "nextTurn" });
     else pi.sendMessage(message, {});

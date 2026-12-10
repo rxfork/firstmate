@@ -66,6 +66,26 @@ export function registerRollover(pi: ExtensionAPI, primary: (ctx: ExtensionConte
     },
   });
 
+  function startStow(ctx: ExtensionContext): void {
+    if (!owns(ctx) || overflow || stowing) return;
+    const tokens = ctx.getContextUsage()?.tokens;
+    const window = ctx.model?.contextWindow;
+    if (tokens == null || !Number.isFinite(tokens) || !window || tokens / window < 0.60) return;
+    stowing = true;
+    ctx.ui.notify("Firstmate reached 60% context. Running stow before opening a new session.", "info");
+    pi.sendMessage({
+      customType: "fm-context-stow",
+      content: `Automatic /stow for the main Firstmate session. Read and follow ${join(root, ".agents/skills/stow/SKILL.md")} in full. Do not take on unrelated work or invoke /new. Only if the complete skill pass meets all of its reset-safe conditions, call ${receipt} with resetSafe=true as your last tool, then give the full stow completion receipt. If any condition is unresolved, do not call the tool; report what is outstanding and leave the session open.`,
+      display: false,
+    }, { triggerTurn: true });
+  }
+
+  // A supervision run can keep calling tools without ever settling.
+  pi.on("turn_end", (event, ctx) => {
+    if (event.message.role === "assistant" && event.message.stopReason !== "error" &&
+        event.message.stopReason !== "aborted") startStow(ctx);
+  });
+
   pi.on("agent_settled", (event, ctx) => {
     if (!owns(ctx) || overflow || event.aborted || ctx.hasPendingMessages()) return;
     if (stowing) {
@@ -81,16 +101,7 @@ export function registerRollover(pi: ExtensionAPI, primary: (ctx: ExtensionConte
       return;
     }
 
-    const tokens = ctx.getContextUsage()?.tokens;
-    const window = ctx.model?.contextWindow;
-    if (tokens == null || !Number.isFinite(tokens) || !window || tokens / window < 0.60) return;
-    stowing = true;
-    ctx.ui.notify("Firstmate reached 60% context. Running stow before opening a new session.", "info");
-    pi.sendMessage({
-      customType: "fm-context-stow",
-      content: `Automatic /stow for the main Firstmate session. Read and follow ${join(root, ".agents/skills/stow/SKILL.md")} in full. Do not take on unrelated work or invoke /new. Only if the complete skill pass meets all of its reset-safe conditions, call ${receipt} with resetSafe=true as your last tool, then give the full stow completion receipt. If any condition is unresolved, do not call the tool; report what is outstanding and leave the session open.`,
-      display: false,
-    }, { triggerTurn: true });
+    startStow(ctx);
   });
 }
 
