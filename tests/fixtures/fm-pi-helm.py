@@ -129,6 +129,14 @@ def take():
     call(*term, "new-window", "-d", "-n", "client", cmd)
     until(lambda: owner()["role"] == "helm" and owner()["token"] != old)
     assert owner()["session"] == session
+    until(
+        lambda: "Helm active" in call(
+            *term, "capture-pane", "-p", "-t", "client"
+        ).stdout
+    )
+    screen = call(*term, "capture-pane", "-p", "-t", "client").stdout
+    assert "conversation history" in screen, screen
+    assert "Before exiting, use /yield to return control to Firstmate." in screen, screen
 
 
 def send_yield():

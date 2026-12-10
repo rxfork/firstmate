@@ -24,6 +24,15 @@ export default function helm(pi: ExtensionAPI) {
       }
     }, 200);
     timer.unref();
+    if (role === 'helm' && ctx.hasUI) {
+      ctx.ui.notify(
+        'Helm active - you control this worker.\n' +
+        'Messages above are conversation history, not a new response.\n' +
+        'Type an instruction to continue.\n' +
+        'Before exiting, use /yield to return control to Firstmate.',
+        'info',
+      );
+    }
   });
   pi.on('session_shutdown', () => clearInterval(timer));
   if (process.env.FM_HELM_ROLE === 'helm') {
