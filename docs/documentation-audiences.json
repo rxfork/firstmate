@@ -302,6 +302,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/swab-the-deck/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/updatefirstmate/SKILL.md",
       "audience": "agent-runtime"
     },
