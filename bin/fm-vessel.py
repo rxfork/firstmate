@@ -655,6 +655,7 @@ def rsync_payload(anchor, record, source, destination):
             "rsync",
             "--progress",
             "--archive",
+            "--hard-links",
             "--delete",
             "--delete-excluded",
             "--partial",
