@@ -13,4 +13,6 @@ __pycache__/
 config/
 .claude/settings.local.json
 
-.tools/
+.tools/*
+!.tools/package.json
+!.tools/package-lock.json

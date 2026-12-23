@@ -1,0 +1,262 @@
+#!/usr/bin/env -S fish --no-config
+
+set --local core (path dirname -- (path dirname -- (path resolve -- (status filename))))
+set --prepend fish_function_path "$core/fish/functions"
+
+function firstmate --inherit-variable core
+    switch "$argv[1]"
+        case init completion
+            if test "$argv[1]" = completion; and test "$argv[2]" = vessels
+                __firstmate_vessels "$core" $argv[3..-1]
+                return "$status"
+            end
+            if test (count $argv) -ne 2; or test "$argv[2]" != fish
+                printf 'Usage: firstmate %s fish\n' "$argv[1]" >&2
+                return 2
+            end
+            command cat "$core/fish/$argv[1].fish"
+            return "$status"
+        case tools
+            set --erase argv[1]
+            argparse if-missing -- $argv; or return "$status"
+            if set --query argv[1]
+                printf 'Usage: firstmate tools [--if-missing]\n' >&2
+                return 2
+            end
+            if set --query _flag_if_missing; and test -f "$core/.tools/node_modules/.package-lock.json"
+                return 0
+            end
+            command npm --prefix "$core/.tools" ci --ignore-scripts
+            return "$status"
+    end
+
+    set --local leading_options
+    while set --query argv[1]
+        switch "$argv[1]"
+            case --vessel
+                set --append leading_options $argv[1..2]
+                set --erase argv[1..2]
+            case '--vessel=*'
+                set --append leading_options "$argv[1]"
+                set --erase argv[1]
+            case '*'
+                break
+        end
+    end
+
+    set --local subcommand launch
+    if set --query argv[1]
+        switch "$argv[1]"
+            case launch station spyglass helm aheadfull allstop sail scuttle
+                set subcommand "$argv[1]"
+                set --erase argv[1]
+        end
+    end
+
+    set --prepend argv $leading_options
+
+    set --local usage \
+        'Usage: firstmate [launch] [ANCHOR] [--vessel NAME] [--] [Pi arguments...]' \
+        '       firstmate station [DIRECTORY] [--vessel NAME] [QUERY ...]' \
+        '       firstmate spyglass [ANCHOR] [--vessel NAME]' \
+        '       firstmate helm [ANCHOR] [--vessel NAME]' \
+        '       firstmate sail [ANCHOR] [--vessel NAME] [--to HARBOR | --from HARBOR | --cancel]' \
+        '       firstmate aheadfull [ANCHOR] [--vessel NAME]' \
+        '       firstmate allstop [ANCHOR] [--vessel NAME]' \
+        '       firstmate scuttle [ANCHOR] [--vessel NAME]' \
+        '       firstmate tools [--if-missing]' \
+        '       firstmate init fish' \
+        '       firstmate completion fish'
+
+    set --local pi_arguments
+    if test "$subcommand" = launch
+        set --local separator (contains --index -- -- $argv)
+        if set --query separator[1]
+            set pi_arguments $argv[(math "$separator" + 1)..-1]
+            set --erase argv["$separator"..-1]
+        end
+    end
+
+    argparse \
+        --ignore-unknown \
+        --strict-longopts \
+        h/help \
+        'vessel=+' \
+        -- $argv
+    or return "$status"
+
+    if set --query --function _flag_help
+        if test "$subcommand" = station
+            printf 'Usage: firstmate station [DIRECTORY] [--vessel NAME] [QUERY ...]\n'
+            return 0
+        end
+        printf '%s\n' $usage
+        if test "$subcommand" = helm
+            printf '\n%s\n' 'Pick a local Pi worker to open its saved session in this terminal using the vessel nono profile.'
+            printf '%s\n' \
+                'Only workers launched with Helm support are listed. In Pi, use /yield to return the session to Firstmate.' \
+                'If the terminal closes or a return is interrupted, run fm helm again and select the same worker.'
+        end
+        printf '\n%s\n' \
+            'Without an anchor, Firstmate uses the nearest directory containing .firstmate.' \
+            'If none is found, launch uses the current directory; other commands require a .firstmate directory or an explicit anchor.' \
+            'A bare name checks NAME.env, NAME-flagship.env, then the same names with a private- prefix.' \
+            'Use ./NAME to select a directory instead.' \
+            'Registry files live in $XDG_CONFIG_HOME/firstmate/vessels (default ~/.config/firstmate/vessels).' \
+            '--vessel NAME may precede the subcommand or follow it. The default vessel is flagship.' \
+            'Use -- to pass arguments directly to Pi.' \
+            'aheadfull recovers workers without opening Pi; launch recovers a stopped vessel before opening Pi.'
+        return 0
+    end
+
+    if set --query --function _flag_vessel[2]
+        printf 'firstmate: launcher options must not be repeated\n' >&2
+        return 2
+    end
+
+    set --local selected_anchor
+    set --local vessel_name
+    if set --query --function _flag_vessel
+        set vessel_name "$_flag_vessel"
+    end
+    if test "$subcommand" = station
+        __firstmate_station "$vessel_name" $argv
+        return "$status"
+    end
+    if set --query argv[1]; and not string match --quiet -- '-*' "$argv[1]"
+        set selected_anchor "$argv[1]"
+        set --erase argv[1]
+        if string match --quiet --regex '^[a-z0-9][a-z0-9_-]*$' -- "$selected_anchor"
+            set --local config_home "$HOME/.config"
+            if test -n "$XDG_CONFIG_HOME"
+                set config_home "$XDG_CONFIG_HOME"
+            end
+            for name in "$selected_anchor" "$selected_anchor-flagship" \
+                "private-$selected_anchor" "private-$selected_anchor-flagship"
+                set --local entry "$config_home/firstmate/vessels/$name.env"
+                if not test -e "$entry"; and not test -L "$entry"
+                    continue
+                end
+                set --local registered (__firstmate_registry_read "$entry")
+                if test "$status" -ne 0
+                    printf 'firstmate: invalid vessel registry file: %s\n' "$entry" >&2
+                    return 2
+                end
+                if set --query vessel_name[1]; and test "$vessel_name" != "$registered[2]"
+                    printf 'firstmate: --vessel conflicts with %s; use an explicit anchor path to select a different vessel\n' "$entry" >&2
+                    return 2
+                end
+                set selected_anchor "$registered[1]"
+                set vessel_name "$registered[2]"
+                break
+            end
+        end
+    else if test "$subcommand" = spyglass
+        set selected_anchor "$PWD"
+    else
+        set selected_anchor (__firstmate_find_anchor "$PWD")
+        if not set --query selected_anchor[1]
+            if test "$subcommand" != launch
+                printf 'firstmate %s: no ancestor contains .firstmate; pass an explicit anchor\n' "$subcommand" >&2
+                return 1
+            end
+            set selected_anchor "$PWD"
+        end
+    end
+
+    if contains -- "$subcommand" aheadfull allstop scuttle spyglass helm; and set --query argv[1]
+        printf 'firstmate: %s does not accept extra arguments\n' "$subcommand" >&2
+        return 2
+    end
+    set --local target --anchor "$selected_anchor"
+    if set --query vessel_name[1]
+        set --append target --vessel "$vessel_name"
+    end
+
+    if test "$subcommand" = spyglass
+        __firstmate_spyglass "$target[2]" "$vessel_name"
+        return "$status"
+    end
+
+    if not test -x "$core/bin/fm-anchor.sh"
+        printf 'firstmate: this firstmate version is missing fm-anchor.sh\n' >&2
+        return 1
+    end
+
+    set --local --export PATH $PATH
+    if test -d "$core/.tools/node_modules/.bin"
+        set --prepend PATH "$core/.tools/node_modules/.bin"
+    end
+
+    if test "$subcommand" = allstop
+        command "$core/bin/fm-anchor.sh" allstop $target >/dev/null
+        return "$status"
+    end
+
+    if test "$subcommand" = sail
+        command "$core/bin/fm-anchor.sh" "$subcommand" $target $argv >/dev/null
+        return "$status"
+    end
+
+    if test "$subcommand" = scuttle
+        command "$core/bin/fm-anchor.sh" scuttle $target --interactive $argv >/dev/null
+        or return "$status"
+        printf '%s%s\n' \
+            'Local vessel scuttled; other vessels, outside repositories ' \
+            'and other harbors were not removed.'
+        return 0
+    end
+
+    set --local tools tmux nono
+    if test "$subcommand" = launch
+        set --append tools pi
+    end
+    for tool in $tools
+        if not command --query "$tool"
+            printf 'firstmate: required tool is missing: %s\n' "$tool" >&2
+            return 1
+        end
+    end
+
+    set --local anchor (path resolve -- "$target[2]")
+    if not set --query vessel_name[1]
+        set vessel_name flagship
+    end
+    set --local vessel "$anchor/.firstmate/$vessel_name"
+    set --local sandbox nono run \
+        --strict-broker-path \
+        --profile firstmate \
+        --workdir "$core" \
+        --read "$core" \
+        --allow "$vessel" \
+        --allow-file "$anchor/.firstmate/$vessel_name.lock" \
+        --read-file "$anchor/.firstmate/$vessel_name.json" \
+        --read-file "$anchor/.firstmate/AGENTS.md" \
+        --read "$anchor/.firstmate/.agents" \
+        --
+
+    if test "$subcommand" = helm
+        set --local rows (command "$core/bin/fm-anchor.sh" helm $target list)
+        or return "$status"
+        if not set --query rows[1]
+            printf 'firstmate helm: no Helm-capable Pi workers (workers need a Helm-capable launch)\n' >&2
+            return 1
+        end
+        set --local selected (printf '%s\n' $rows | command fzf --no-multi --no-history --delimiter=\t --with-nth=1,3 --prompt='Helm> ')
+        contains -- "$selected" $rows; or return 1
+        set --local fields (string split \t -- "$selected")
+        command $sandbox "$core/bin/fm-anchor.sh" helm $target take "$fields[1]" "$fields[2]"
+        return "$status"
+    end
+
+    if test "$subcommand" = aheadfull
+        command $sandbox "$core/bin/fm-anchor.sh" aheadfull $target
+        return "$status"
+    end
+
+    command "$core/bin/fm-anchor.sh" open $target --agent pi -- \
+        $sandbox "$core/bin/fm-anchor.sh" aheadfull $target --if-pending -- \
+        pi --approve --session-dir "$vessel/pi/primary" --continue --name "captain - $(path basename -- "$anchor")/$vessel_name" $argv $pi_arguments
+end
+
+firstmate $argv
